@@ -12,6 +12,8 @@ pub enum FileKind {
     Cdc,
     /// Block model (`q3acdc model` output).
     Model,
+    /// IP abstraction in the Accellera CDC 1.0 Tcl format.
+    Accellera,
 }
 
 impl FileKind {
@@ -23,6 +25,7 @@ impl FileKind {
             FileKind::Sdc => "sdc",
             FileKind::Cdc => "cdc",
             FileKind::Model => "model",
+            FileKind::Accellera => "accellera",
         }
     }
 }
@@ -198,7 +201,7 @@ pub fn parse_manifest(file: &Arc<str>, src: &str) -> (Manifest, Vec<Diag>) {
                     m.top = a;
                 }
             }
-            "netlist" | "rtl" | "liberty" | "sdc" | "cdc" | "model" => {
+            "netlist" | "rtl" | "liberty" | "sdc" | "cdc" | "model" | "accellera" => {
                 if let Some(a) = one_arg(&mut diags) {
                     let kind = match dir.as_str() {
                         "netlist" => FileKind::Netlist,
@@ -206,6 +209,7 @@ pub fn parse_manifest(file: &Arc<str>, src: &str) -> (Manifest, Vec<Diag>) {
                         "liberty" => FileKind::Liberty,
                         "sdc" => FileKind::Sdc,
                         "model" => FileKind::Model,
+                        "accellera" => FileKind::Accellera,
                         _ => FileKind::Cdc,
                     };
                     m.files.push(FileRef {

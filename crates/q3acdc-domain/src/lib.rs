@@ -92,6 +92,12 @@ pub struct Domains {
     pub reset_domains: Vec<ResetDomain>,
     pub min_stages: Vec<u32>,
     pub diags: Vec<Diag>,
+    /// Nets driven by a blackbox output whose domain an IP abstraction
+    /// declares (Accellera CDC `-associated_from_clocks`): net -> clocks.
+    pub ip_src: BTreeMap<u32, Vec<u32>>,
+    /// Nets driving the asynchronous reset pins of IP abstractions: reset
+    /// roots of elements inside the IP (so their reset synchronizer is seen).
+    pub ip_resets: Vec<u32>,
 }
 
 impl Domains {
@@ -861,5 +867,7 @@ pub fn infer(sir: &Sir, cons: &Constraints, opt: &Options) -> Domains {
         reset_domains,
         min_stages,
         diags,
+        ip_src: BTreeMap::new(),
+        ip_resets: Vec::new(),
     }
 }

@@ -1,0 +1,9 @@
+{ "exit_code": 1, "crossings": 5, "findings": [
+  { "rule": "CDC-U01", "objects": ["fa", "u_ip.q_b[0]"] },
+  { "rule": "CDC-U01", "objects": ["fa", "u_ip.q_b[1]"] },
+  { "rule": "CDC-S01", "objects": ["fa", "u_ip.s1"] },
+  { "rule": "CDC-S01", "objects": ["u_ip.q_a", "rb1"] },
+  { "rule": "CDC-U01", "objects": ["u_ip.q_b[0]", "ra"] },
+  { "rule": "RDC-C01", "objects": ["u_ip.s2", "u_ip.q_b[0]"] },
+  { "rule": "RDC-C01", "objects": ["u_ip.s2", "u_ip.q_b[1]"] },
+  { "rule": "NET-I01", "objects": ["u_ip.q_b[1]"] } ] }

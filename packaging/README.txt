@@ -19,6 +19,9 @@ Install
 Use
   q3acdc check <manifest> [--json <file>] [--html <file>] [--sarif <file>] [--threads <n>]
   q3acdc model <manifest> --out <file>     block model of a design for reuse
+  q3acdc abstract <manifest> [--out <f>]   Accellera CDC 1.0 Tcl abstraction of the top
+  q3acdc sva <ip.tcl> [--out <f.sv>]       closed-box CDC assertions (Accellera CDC 1.0 clause 8)
+  q3acdc ipxact <ip.tcl> [--out <f.xml>]   IP-XACT 1685-2022 + clause 7 extensions (draft namespace)
   q3acdc cone <manifest> --to <cell>      fanin cone of a destination (JSON)
   q3acdc templates [--out <dir>]          prove the synchronizer templates (CNF + DRAT for q3acdc-check)
 
@@ -34,5 +37,6 @@ GUI (separate build, GPUI): cargo build --release --manifest-path crates/q3acdc-
     netlist "gates.v"
     liberty "cells.lib"
     sdc "constraints.sdc"
+    accellera "ip/ip_cdc.tcl"     (an IP given by its Accellera CDC abstraction)
 
   Exit code: 0 no violation, 1 violations found, 2 input error, 3 internal error.

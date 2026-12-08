@@ -1,0 +1,6 @@
+{ "exit_code": 1, "check_rules": ["ACC-I22"], "findings": [
+  { "rule": "ACC-E21", "objects": ["rst1_n", "u_ip.rst1_n"] },
+  { "rule": "ACC-W27", "objects": ["a0", "u_ip.d0"] },
+  { "rule": "ACC-I22", "objects": ["a1", "u_ip.d1"] },
+  { "rule": "RDC-A01", "objects": ["rst0_n", "clk"] },
+  { "rule": "RDC-A01", "objects": ["rst1_n", "clk"] } ] }

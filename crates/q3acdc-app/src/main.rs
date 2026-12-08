@@ -13,6 +13,9 @@ usage:
   q3acdc parse   <manifest> [--threads <n>]
   q3acdc dump    <manifest> --what <clocks|domains|crossings|sir> [--json <file>] [--threads <n>]
   q3acdc model   <manifest> --out <file> [--threads <n>]     (block model of the manifest's top)
+  q3acdc abstract <manifest> [--out <file>] [--threads <n>]   (Accellera CDC 1.0 Tcl abstraction of the top)
+  q3acdc sva     <abstraction.tcl> [--out <file>]   (closed-box CDC integrity SVA, Accellera CDC 1.0 clause 8)
+  q3acdc ipxact  <abstraction.tcl> [--out <file>]   (IP-XACT 1685-2022 + Accellera CDC 1.0 clause 7 vendor extensions; DRAFT namespace)
   q3acdc cone    <manifest> --to <cell> [--json <file>] [--max-cells <n>]   (fanin cone of a destination, JSON)
   q3acdc templates [--out <dir>] [--max-stages <n>]   (prove the synchronizer templates; --out writes CNF + DRAT for q3acdc-check)
   q3acdc rules
@@ -212,6 +215,65 @@ fn real_main() -> Result<i32, String> {
                 );
             }
             Ok(0)
+        }
+        "abstract" => {
+            let m = a.manifest.clone().ok_or("missing <manifest>")?;
+            match q3acdc_app::accellera_abstraction(&m, a.threads) {
+                Ok(t) => {
+                    let out = a.out.clone().or(Some(PathBuf::from("-")));
+                    write_out(&out, &t)?;
+                    if let Some(p) = a.out.as_ref().filter(|_| !a.quiet) {
+                        println!("Accellera CDC abstraction -> {}", p.display());
+                    }
+                    Ok(0)
+                }
+                Err(o) => {
+                    for f in &o.findings {
+                        if f.diag.severity == q3acdc_text::Severity::Error {
+                            eprintln!("{}  ({})  {}", f.diag.rule, f.diag.loc, f.diag.message);
+                        }
+                    }
+                    Ok(EXIT_INPUT)
+                }
+            }
+        }
+        "sva" => {
+            let t = a.manifest.clone().ok_or("missing <abstraction.tcl>")?;
+            match q3acdc_app::accellera_sva(&t) {
+                Ok(sv) => {
+                    let out = a.out.clone().or(Some(PathBuf::from("-")));
+                    write_out(&out, &sv)?;
+                    Ok(0)
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    Ok(EXIT_INPUT)
+                }
+            }
+        }
+        "ipxact" => {
+            let t = a.manifest.clone().ok_or("missing <abstraction.tcl>")?;
+            match q3acdc_app::accellera_ipxact(&t) {
+                Ok(docs) => {
+                    let out = a.out.clone().unwrap_or(PathBuf::from("-"));
+                    if docs.len() == 1 || out.as_os_str() == "-" {
+                        let all: Vec<&str> = docs.iter().map(|(_, x)| x.as_str()).collect();
+                        write_out(&Some(out), &all.join("\n"))?;
+                    } else {
+                        // one component per document: <out stem>_<module>.xml
+                        let stem = out.with_extension("");
+                        for (name, x) in &docs {
+                            let p = PathBuf::from(format!("{}_{name}.xml", stem.display()));
+                            write_out(&Some(p), x)?;
+                        }
+                    }
+                    Ok(0)
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    Ok(EXIT_INPUT)
+                }
+            }
         }
         "cone" => {
             let m = a.manifest.clone().ok_or("missing <manifest>")?;

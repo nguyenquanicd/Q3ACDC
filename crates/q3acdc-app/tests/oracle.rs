@@ -72,7 +72,21 @@ impl Oracle<'_> {
                 };
                 Some((name, dom))
             }
-            CellKind::Blackbox => Some((sir.name_of(cell).to_string(), Leaf::Async)),
+            // an IP abstraction declares the clocks of the pin (Accellera CDC)
+            CellKind::Blackbox => match self.d.ip_src.get(&n) {
+                Some(v) => {
+                    let pin = sir
+                        .cell_pins(c)
+                        .find(|&p| sir.pins[p].net == n)
+                        .map(|p| sir.pin_name(p).to_string())
+                        .unwrap();
+                    Some((
+                        format!("{}.{pin}", sir.name_of(cell)),
+                        Leaf::Clocks(v.clone()),
+                    ))
+                }
+                None => Some((sir.name_of(cell).to_string(), Leaf::Async)),
+            },
             _ => None,
         }
     }

@@ -4,6 +4,7 @@
 //! Phase 2: per destination, iterative backward DFS of the data cone
 //! (epoch-marked), then classification of the receiving structure.
 
+pub mod ip;
 pub mod mtbf;
 pub mod rdc;
 pub mod scheme;
@@ -330,10 +331,14 @@ impl Ctx<'_> {
                 };
                 (pname, dom)
             }
-            CellKind::Blackbox => (
-                sir.name_of(cell).to_string(),
-                SrcDom::Unknown(self.sir.name_of(cell).to_string()),
-            ),
+            CellKind::Blackbox => match self.d.ip_src.get(&n) {
+                // an IP abstraction declares the pin's driving clocks
+                Some(v) => (ip::pin_label(sir, c, n), SrcDom::Clocks(v.clone())),
+                None => (
+                    sir.name_of(cell).to_string(),
+                    SrcDom::Unknown(self.sir.name_of(cell).to_string()),
+                ),
+            },
             _ => return None,
         };
         Some(Source {

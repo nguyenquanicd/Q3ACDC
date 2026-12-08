@@ -153,6 +153,156 @@ pub const RULES: &[(&str, Severity, &str)] = &[
         Severity::Info,
         "Instance analyzed through a block model (interface logic only)",
     ),
+    (
+        "ACC-E01",
+        Severity::Error,
+        "Accellera CDC file: Tcl syntax error",
+    ),
+    (
+        "ACC-E02",
+        Severity::Error,
+        "Accellera CDC file: name not specified",
+    ),
+    (
+        "ACC-E03",
+        Severity::Error,
+        "Accellera CDC file: unknown command or attribute",
+    ),
+    (
+        "ACC-E04",
+        Severity::Error,
+        "Accellera CDC file: command before set_module",
+    ),
+    (
+        "ACC-E05",
+        Severity::Error,
+        "Accellera CDC file: invalid attribute value",
+    ),
+    (
+        "ACC-E06",
+        Severity::Error,
+        "Accellera CDC file: group name used twice",
+    ),
+    (
+        "ACC-E07",
+        Severity::Error,
+        "Accellera CDC file: malformed port range",
+    ),
+    (
+        "ACC-E08",
+        Severity::Error,
+        "Accellera CDC file: attribute not applicable to the port type",
+    ),
+    (
+        "ACC-E09",
+        Severity::Error,
+        "Accellera CDC file: clock group names a clock that is not a clock port",
+    ),
+    (
+        "ACC-E10",
+        Severity::Error,
+        "Two Accellera CDC abstractions for one module",
+    ),
+    (
+        "ACC-W01",
+        Severity::Warning,
+        "Accellera CDC file: command outside the accellera_cdc namespace ignored",
+    ),
+    (
+        "ACC-W02",
+        Severity::Warning,
+        "Accellera CDC file: mandatory -polarity missing",
+    ),
+    (
+        "ACC-W03",
+        Severity::Warning,
+        "Accellera CDC file: attribute names an undeclared clock or reset port",
+    ),
+    (
+        "ACC-W04",
+        Severity::Warning,
+        "Accellera CDC file: singular attribute spelling read as the plural",
+    ),
+    (
+        "ACC-E20",
+        Severity::Error,
+        "Unsynchronized crossing into an IP pin (abstraction declares no internal synchronizer)",
+    ),
+    (
+        "ACC-E21",
+        Severity::Error,
+        "Asynchronous reset into an IP pin not synchronized",
+    ),
+    (
+        "ACC-E22",
+        Severity::Error,
+        "IP pin tied to the opposite of the constant its abstraction assumes",
+    ),
+    (
+        "ACC-I20",
+        Severity::Info,
+        "Crossing into an IP pin synchronized inside the IP (-logic internal_sync)",
+    ),
+    (
+        "ACC-W20",
+        Severity::Warning,
+        "IP pin not constant although its abstraction assumes a constant",
+    ),
+    (
+        "ACC-I21",
+        Severity::Info,
+        "Crossing into an IP data pin qualified by the IP's CDC control port",
+    ),
+    (
+        "ACC-W21",
+        Severity::Warning,
+        "IP clock pin not reached by any clock",
+    ),
+    (
+        "ACC-W22",
+        Severity::Warning,
+        "IP data pin without -associated_to_clocks: crossings into it not checked",
+    ),
+    (
+        "ACC-W23",
+        Severity::Warning,
+        "Combinational logic before a synchronizer inside an IP",
+    ),
+    (
+        "ACC-E23",
+        Severity::Error,
+        "IP rdc_control generated outside the reset domain of its receiving logic",
+    ),
+    (
+        "ACC-E24",
+        Severity::Error,
+        "IP rdc_control derived from an asynchronous reset",
+    ),
+    (
+        "ACC-I22",
+        Severity::Info,
+        "Reset domain crossing into an IP pin blocked by the IP's rdc_control",
+    ),
+    (
+        "ACC-W27",
+        Severity::Warning,
+        "Reset domain crossing into an IP pin (no internal synchronizer, no rdc_control)",
+    ),
+    (
+        "ACC-W24",
+        Severity::Warning,
+        "IP clock group connected to asynchronous clocks",
+    ),
+    (
+        "ACC-W25",
+        Severity::Warning,
+        "IP pin without set_port in its abstraction",
+    ),
+    (
+        "ACC-W26",
+        Severity::Warning,
+        "Bits of an IP bus synchronized one by one inside the IP (not Gray coded, no control)",
+    ),
     ("HDL-E02", Severity::Error, "RTL construct not supported"),
     ("HDL-E03", Severity::Error, "Include file not found"),
     ("HDL-E04", Severity::Error, "Undefined or malformed macro"),

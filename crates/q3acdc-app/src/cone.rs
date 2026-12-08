@@ -47,6 +47,8 @@ pub fn cone_json(
     enum Key {
         Cell(u32),
         StaticNet(u32),
+        /// An IP output pin whose clocks an Accellera abstraction declares.
+        IpPin(u32),
     }
     let mut ids: BTreeMap<Key, usize> = BTreeMap::new();
     let mut nodes: Vec<Json> = Vec::new();
@@ -72,6 +74,25 @@ pub fn cone_json(
                 .with("domain", "static")
                 .with("clocks", Vec::<String>::new())
                 .with("location", sir.net_loc(n).to_string()),
+            Key::IpPin(n) => {
+                let c = sir.driver_cell(n).unwrap_or(NONE);
+                let pin = sir
+                    .cell_pins(c)
+                    .find(|&p| sir.pins[p].net == n && sir.pins[p].role() == Role::BbOut)
+                    .map(|p| sir.pin_name(p))
+                    .unwrap_or("");
+                let clocks: Vec<String> = d.ip_src[&n]
+                    .iter()
+                    .map(|&k| d.clocks[k as usize].name.clone())
+                    .collect();
+                Json::obj()
+                    .with("name", format!("{}.{pin}", sir.cell_name(c)))
+                    .with("type", sir.cell_type(c))
+                    .with("role", "source")
+                    .with("domain", "clock")
+                    .with("clocks", clocks)
+                    .with("location", sir.cells[c as usize].loc().to_string())
+            }
             Key::Cell(c) => {
                 let cell = &sir.cells[c as usize];
                 let k = cell.kind;
@@ -121,7 +142,7 @@ pub fn cone_json(
             (Some(t), Key::Cell(c)) if sir.out_net(c) != NONE => {
                 j.with("taint", t.of(sir.out_net(c)).label())
             }
-            (Some(t), Key::StaticNet(n)) => j.with("taint", t.of(n).label()),
+            (Some(t), Key::StaticNet(n) | Key::IpPin(n)) => j.with("taint", t.of(n).label()),
             _ => j,
         };
         nodes.push(j.with("id", i));
@@ -157,6 +178,8 @@ pub fn cone_json(
             );
             let key = if comb && d.static_nets.contains(n as usize) {
                 Key::StaticNet(n)
+            } else if d.ip_src.contains_key(&n) {
+                Key::IpPin(n)
             } else {
                 Key::Cell(drv)
             };

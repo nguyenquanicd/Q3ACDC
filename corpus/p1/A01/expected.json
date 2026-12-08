@@ -1,0 +1,6 @@
+{ "exit_code": 1, "crossings": 2, "check_rules": ["ACC-I20"], "findings": [
+  { "rule": "ACC-E20", "objects": ["fa", "u_ip.bus[0]"] },
+  { "rule": "ACC-E20", "objects": ["fa", "u_ip.bus[1]"] },
+  { "rule": "ACC-I20", "objects": ["fa", "u_ip.d_sync"] },
+  { "rule": "CDC-S01", "objects": ["u_ip.q_a", "rb1"] },
+  { "rule": "CDC-U01", "objects": ["u_ip.q_b[0]", "ra"] } ] }

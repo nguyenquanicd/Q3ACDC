@@ -22,6 +22,10 @@ pub struct ElabInput<'a> {
     /// Block models: an instance of `model.module` becomes the model's
     /// interface logic (see `blockmodel`), in place of any definition.
     pub models: &'a [crate::blockmodel::BlockModel],
+    /// Declared pin directions of blackbox modules (module, port base name,
+    /// is output), e.g. from an Accellera CDC abstraction: these pins keep
+    /// their role instead of the "no other driver" guess.
+    pub bb_dirs: &'a [(String, String, bool)],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -159,6 +163,8 @@ struct B<'a> {
     name_buf: String,
     /// Reused list of a primitive's connected pins.
     prim_nets: Vec<(&'static str, u32)>,
+    /// Blackbox pins whose direction was declared (`ElabInput::bb_dirs`).
+    fixed_pins: HashSet<usize>,
     /// The top module's instances, taken out of the AST so that each is
     /// freed once elaborated (see [`elaborate_consuming`]).
     top_insts: Option<TopSrc<'a>>,
@@ -298,6 +304,7 @@ fn elaborate_with<'a>(
         types: HashMap::default(),
         name_buf: String::new(),
         prim_nets: Vec::new(),
+        fixed_pins: HashSet::default(),
         top_insts,
     };
     for f in inp.files {
@@ -831,8 +838,16 @@ impl<'a> B<'a> {
                 (None, Some(m)) => port_width(m, pin),
                 (None, None) => 1,
             };
+            // an undefined blackbox takes every connection at its own width
+            let bb_any = model.is_none()
+                && mdef.is_none()
+                && self
+                    .inp
+                    .blackboxes
+                    .iter()
+                    .any(|b| b == inst.type_name.as_str());
             let fits = |pin: &str, bits: &Option<Small<Bit>>| {
-                bits.as_ref().is_none_or(|b| b.len() == width(pin))
+                bb_any || bits.as_ref().is_none_or(|b| b.len() == width(pin))
             };
             if conns.iter().all(|(pin, bits, _)| fits(pin, bits)) {
                 return self.instance_element(inst, &inst.name, conns, pi, ps);
@@ -1099,7 +1114,21 @@ impl<'a> B<'a> {
                         };
                         let n = self.bit_net(*bit);
                         self.push_inst_pin(iname, sname, &pn, n);
-                        pins.push((Role::BbIn, pn, n));
+                        let dir = self
+                            .inp
+                            .bb_dirs
+                            .iter()
+                            .find(|(m, p, _)| m == ty && p == pin)
+                            .map(|x| x.2);
+                        if dir.is_some() {
+                            self.fixed_pins.insert(self.pins.len() + pins.len());
+                        }
+                        let role = if dir == Some(true) {
+                            Role::BbOut
+                        } else {
+                            Role::BbIn
+                        };
+                        pins.push((role, pn, n));
                     }
                 }
             }
@@ -1706,7 +1735,10 @@ impl<'a> B<'a> {
             }
         }
         for i in 0..self.pins.len() {
-            if self.pins[i].role() == Role::BbIn && self.pins[i].net != NONE {
+            if self.pins[i].role() == Role::BbIn
+                && self.pins[i].net != NONE
+                && !self.fixed_pins.contains(&i)
+            {
                 let r = self.uf.find(self.pins[i].net);
                 if let std::collections::hash_map::Entry::Vacant(e) = other_drivers.entry(r) {
                     self.pins[i].set_role(Role::BbOut);

@@ -66,6 +66,7 @@ fn design(netlist: &str) -> Result<(Sir, Domains), String> {
         blackboxes: &[],
         sync_cells: &[],
         models: &[],
+        bb_dirs: &[],
     });
     let Some(sir) = sir else {
         return Err(format!(

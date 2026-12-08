@@ -139,6 +139,11 @@ pub fn reset_roots(sir: &Sir, d: &Domains) -> BTreeMap<u32, BTreeSet<u32>> {
         .collect()
 }
 
+/// Reset roots of the asynchronous reset/set pins of cell `c`.
+pub(crate) fn cell_reset_roots(sir: &Sir, d: &Domains, c: u32) -> BTreeSet<u32> {
+    reset_info(sir, d, c).roots
+}
+
 /// RDC findings, and the receivers of reset domain crossings (RDC-C01), which
 /// are sources of `meta` for the taint (brainstorm §3.4).
 pub fn analyze_rdc(sir: &Sir, d: &Domains) -> (Vec<Finding>, Vec<u32>) {
@@ -160,8 +165,13 @@ pub fn analyze_rdc(sir: &Sir, d: &Domains) -> (Vec<Finding>, Vec<u32>) {
 
     // cells of recognised reset synchronizers: they assert asynchronously by design
     let mut sync_cells: BTreeSet<u32> = BTreeSet::new();
-    for info in infos.values() {
-        for &r in &info.roots {
+    let roots: BTreeSet<u32> = infos
+        .values()
+        .flat_map(|i| i.roots.iter().copied())
+        .chain(d.ip_resets.iter().copied())
+        .collect();
+    {
+        for &r in &roots {
             let Some(drv) = sir.driver_cell(r) else {
                 continue;
             };

@@ -11,9 +11,9 @@ Cập nhật: 2026-12-08. Mốc lấy từ lộ trình `Q3ACDC_BRAINSTORM.md` §
 | **P0** | **100%** | Có (corpus 100%; benchmark 1M cell; P0-VER-01…05) | — |
 | **P1** | **100%** | Có (mutant 100%, metamorphic ổn định; GUI GPUI chạy được: crossing browser, source view, clock map) | — |
 | **P2** | **100%** | Có (mọi `SAFE_COMB` kiểm lại được bằng DRAT) | — |
-| **P3** | **86%** | Gần đủ (phân tích tăng dần có; witness xem được trong GUI GPUI) | Accellera 1.0 |
+| **P3** | **100%** | Có (phân tích tăng dần có; witness xem được trong GUI GPUI) | — (IP-XACT dùng namespace tạm đến khi Accellera công bố XSD) |
 | **P4** | **67%** | Chưa (mới đo trên Windows) | 100M cell; chạy CI/ký/notarize trên 3 OS |
-| **Tổng** | **90%** | | |
+| **Tổng** | **93%** | | |
 
 ## Chi tiết từng mốc
 
@@ -35,14 +35,14 @@ Workspace, reader netlist + Liberty, SDC subset, lattice domain, liệt kê cros
 ### P2 — 100% (4 / 4)
 SAT CDCL + DRAT + `q3acdc-check`; RDC; MTBF; mở rộng SystemVerilog.
 
-### P3 — 86% (6 / 7)
+### P3 — 100% (7 / 7)
 | Hạng mục | Điểm | Ghi chú |
 |---|---|---|
 | `q3acdc-mc` (BMC, k-induction, PDR) | 1 | |
 | Formal đa clock | 1 | |
 | Chứng minh template | 1 | Mỗi template (`nff:N`, 3 quy tắc hold) chứng minh một lần bằng k-induction, mọi obligation có DRAT đã kiểm; chứng thư theo hash. Crossing an toàn ghi template trong report và kế thừa bằng chứng. `q3acdc templates --out` xuất CNF + DRAT, `q3acdc-check` kiểm lại độc lập. `lib_sync` là giả định theo khai báo (không thấy bên trong cell) |
 | Tóm tắt phân cấp | 1 | Cả block model (ILM) |
-| Accellera CDC/RDC 1.0 | 0 | Chờ bản đặc tả chính thức |
+| Accellera CDC/RDC 1.0 | 1 | Đã tải đặc tả 1.0 (03/2026). **Xong:** định dạng Tcl (§6: đọc, kiểm tra hợp lệ, ghi). Nhập IP abstraction vào manifest (`accellera "ip.tcl"`) với kiểm tra tích hợp ACC-E20…W27. Xuất abstraction của block (`q3acdc abstract`). Kiểm tra RDC theo §5: `rdc_control`, `set_reset_group`, `internal_sync`. Sinh SVA closed-box (§8 và §5, `q3acdc sva`). Case corpus `p1/A01`: kết quả chạy abstract khớp chạy flat. Case `p1/A02`: các kịch bản RDC. IP-XACT 1685-2022 + vendor extension §7 (`q3acdc ipxact`): cấu trúc phần tử theo sơ đồ schema hình 31–37. **Bản nháp:** đặc tả không công bố namespace URI và XSD nên dùng namespace tạm `urn:q3acdc:draft:accellera-cdc:1.0`, ghi rõ trong file; thuộc tính schema §7 không chứa được giữ trong comment. SVA đã chạy trên Verilator 5.050 (case `p1/A03`): testbench hợp lệ 0 lỗi; testbench vi phạm bắt đủ 9 loại assertion đúng thời điểm. Mô phỏng phát hiện và đã sửa 2 lỗi: `[*N]` Verilator không nhận (đổi sang chuỗi `##1`); hold bỏ sót thay đổi cùng chu kỳ `en` tắt (đổi `|=>` thành `|->`) |
 | GUI: schematic cone, waveform witness, waiver editor | 1 | Có trong `q3acdc-gui`: schematic cone tô màu taint, waveform của counterexample F02, waiver editor (gõ lý do, kiểm tra hợp lệ, xem trước số finding bị waive, ghi vào file `--waivers`). Thêm tab Templates hiển thị chứng thư |
 | Phân tích tăng dần (tiêu chí) | 1 | `--cache` |
 
@@ -57,7 +57,7 @@ SAT CDCL + DRAT + `q3acdc-check`; RDC; MTBF; mở rộng SystemVerilog.
 
 | Việc | Mở khóa |
 |---|---|
-| Cung cấp đặc tả Accellera CDC 1.0 | P3 Accellera |
+| XSD IP-XACT của Accellera CDC 1.0 khi được công bố (namespace `accellera-cdc`) | Thay namespace tạm của `q3acdc ipxact` (không đổi điểm) |
 | Chứng thư ký Windows/macOS + git remote | P4 ký, notarize, CI 3 OS |
 | Máy ≈ 27 GB RAM | P4 100M cell |
 
@@ -67,6 +67,8 @@ Mọi hạng mục còn lại đều cần chủ dự án (bảng trên).
 
 | Ngày | Tổng | P0 | P1 | P2 | P3 | P4 | Thay đổi chính |
 |---|---|---|---|---|---|---|---|
+| 2026-12-08 (8) | 93% | 100% | 100% | 100% | 100% | 67% | IP-XACT §7 (bản nháp, namespace tạm); SVA chạy trên Verilator (case A03), sửa 2 lỗi SVA |
+| 2026-12-08 (7) | 92% | 100% | 100% | 100% | 93% | 67% | Accellera CDC 1.0: định dạng Tcl, nhập/xuất IP abstraction, kiểm tra tích hợp CDC và RDC (§5), sinh SVA; case corpus A01, A02 |
 | 2026-12-08 (6) | 90% | 100% | 100% | 100% | 86% | 67% | GUI GPUI `q3acdc-gui` (6 tab + waiver editor), chạy thật trên Windows |
 | 2026-12-08 (5) | 88% | 100% | 94% | 100% | 79% | 67% | Chứng minh template (P3): k-induction + DRAT, chứng thư theo hash, report ghi template cho mọi crossing an toàn |
 | 2026-12-08 (4) | 85% | 100% | 94% | 100% | 64% | 67% | RDC-C01 chuyển sang σ; τ nhận thêm nguồn `meta` từ RDC; oracle RDC. Taint hợp nhất xong |

@@ -8,7 +8,7 @@ This document follows the roadmap in `docs/Q3ACDC_BRAINSTORM.md` §7. It records
 |---|---|---|
 | **P1** | RTL front-end (Verilog-2005 subset, multi-module elaboration, generate/parameter, `define`/`include`); MCP/handshake recognition (S05); gray recognition (S06); reconvergence (R01); ternary glitch check; cone-hash grouping; waivers (`q3_cdc_waive`, CON-W01); HTML and SARIF 2.1.0 reports; **mutant tests (28/28 caught) and metamorphic tests** (§2.1); **fuzz tests** for every reader (§2.2); **GPUI GUI** `q3acdc-gui` (§3.4) | — |
 | **P2** | CDCL SAT solver (`q3acdc-sat`) with DRAT output; independent DRAT checker (`q3acdc-check`, library + CLI); RDC (A01, A02, S01, C01, G01); MTBF (CDC-T01); `set_input_delay`; **`SAFE_COMB`: SAT glitch check with a DRAT-checked proof** (§3.1); **SystemVerilog extensions** (§2.3) | Unpacked structs, unions, assignment patterns `'{...}`, interface arrays, virtual interfaces |
-| **P3** | `q3acdc-mc`: multi-clock BMC + k-induction (simple path); **PDR/IC3** when k-induction is inconclusive; formal check of bus coherency (F01/F02/F03); **every F01 proof is certified by DRAT** (F04 when certification fails); PDR counterexamples are replayed by BMC; **hierarchical summary** per block in JSON (`hierarchy`), text and HTML; **incremental analysis** (`--cache`, §3.2); **F02 counterexample traces in the report** (`witness`) and GUI view models for the waveform, the waiver editor and the cone schematic (`q3acdc cone`, §3.4); **template proofs**: every synchronizer template proven once (k-induction + DRAT), safe crossings inherit the certificate by hash (§3.7) | **block models**: analyze a block once and reuse its interface logic in a parent (§3.3); Accellera CDC 1.0 format |
+| **P3** | `q3acdc-mc`: multi-clock BMC + k-induction (simple path); **PDR/IC3** when k-induction is inconclusive; formal check of bus coherency (F01/F02/F03); **every F01 proof is certified by DRAT** (F04 when certification fails); PDR counterexamples are replayed by BMC; **hierarchical summary** per block in JSON (`hierarchy`), text and HTML; **incremental analysis** (`--cache`, §3.2); **F02 counterexample traces in the report** (`witness`) and GUI view models for the waveform, the waiver editor and the cone schematic (`q3acdc cone`, §3.4); **template proofs**: every synchronizer template proven once (k-induction + DRAT), safe crossings inherit the certificate by hash (§3.7) | **block models**: analyze a block once and reuse its interface logic in a parent (§3.3); **Accellera CDC 1.0** Tcl abstractions: import with integration checks, export, SVA checked in simulation, IP-XACT (§3.8; IP-XACT namespace is a placeholder) |
 | **P4** | Multi-platform CI from P0; streaming zero-copy netlist lexer; chunked parallel netlist parsing; leaner elaborator, CDC and report; **1M cells: 8.2 s → 2.9 s → 1.5 s with name ids through the frontend (target ≤ 3 s met, §4)**; **memory: 1M-cell peak 1623 → 290 MB, S-IR 400 → 96.6 B/cell (target ≤ 100 met), streaming parse and elaboration; 10M cells in 37–45 s and 2.8 GB, findings equal to the oracle (§4.1)**; **packages and installers for Windows, Linux (glibc, static musl, aarch64) and macOS universal (§4.2)** | 100M cells needs ≈ 27 GB (a larger machine); signing and notarization are wired but wait for the owner's certificates; a release needs a git remote (§4.2) |
 
 Code quality: `cargo fmt --check` and `cargo clippy --workspace --all-targets -D warnings` are clean, and every test target passes. The workspace still uses `std` only, and `Cargo.lock` contains no `source =` line.
@@ -269,6 +269,142 @@ Checks:
 
 `q3acdc templates --out <dir>` writes, per template, the netlist, the constraints, `certificate.json` and every `obligation_<k>.cnf` with its `obligation_<k>.drat`. `q3acdc-check` verifies those files on its own ("s VERIFIED").
 
+### 3.8 Accellera CDC 1.0 IP abstractions (`q3acdc-sdc/src/accellera.rs`, `q3acdc-cdc/src/ip.rs`)
+
+The standard is "IP Abstraction for Clock and Reset Domain Crossing Integration 1.0" (Accellera, March 2026). It was downloaded with the owner's approval and is kept outside the repo. The tool implements it from the text; none of its text is copied.
+
+**Tcl format (clause 6).** The reader supports all six commands in the `accellera_cdc` namespace:
+- `set_module`
+- `set_param` (or `set_parameter`)
+- `set_port`
+- `set_clock_group`
+- `set_reset_group`
+- `set_reset_assertion_sequence`
+
+It also handles:
+- Continuation lines, `;` and comments.
+- Braced lists, a positional name or `-name`.
+- Ranges with parameters (`{RegA[MSB:LSB]}`, `W-1`), concatenations and a leading unpacked range.
+- Override on a repeated `set_port` (the last value of each attribute wins).
+
+It validates every port attribute of clause 4 and its value set.
+
+The errors of clause 6 are input errors ACC-E01…E10, so the run stops with exit code 2:
+- no module set;
+- no name given;
+- an unknown attribute or value;
+- an attribute that does not apply to the type;
+- a bad range;
+- a clock group naming a port that is not a clock;
+- a group name used twice;
+- two abstractions of one module.
+
+Commands outside the namespace are ignored (ACC-W01). A mandatory `-polarity` that is missing gives ACC-W02, and a reference to an undeclared clock or reset gives ACC-W03.
+
+**Import (manifest key `accellera "ip.tcl"`).** A module with an abstraction becomes a blackbox. Its pins take the declared directions, the widths come from the instance, and any definition of the module in the RTL is ignored.
+
+Before the analysis:
+- An output with `-associated_from_clocks` becomes a crossing source in the clocks that the instance's clock pins are connected to. The engine then checks the captures in the top level like any other source.
+- `-cdc_static`, `-constant` or `-ignore` make the output quasi-static.
+- The net on an `async_reset` input is a reset root, so the reset synchronizer in front of it is recognised.
+
+After the analysis, every input pin is checked against its `-associated_to_clocks`:
+
+| Rule | Severity | When |
+|---|---|---|
+| ACC-E20 | error | a source asynchronous to the pin and no internal synchronizer declared |
+| ACC-E21 | error | the same for an `async_reset` pin |
+| ACC-I20 | info | the pin declares `-logic internal_sync` |
+| ACC-I21 | info | the data pin is qualified by a `-type cdc_control` port (`-cdc_control`, or `-associated_inputs` of the control) |
+| ACC-W23 | warning | combinational logic in front of an internal synchronizer |
+| ACC-W26 | warning | two or more bits of one bus synchronized one by one inside the IP, without `-hamming1` and without a control |
+| ACC-E22 / ACC-W20 | error / warning | a declared `-constant` is tied to the other value / is not constant |
+| ACC-W21 | warning | a clock pin is reached by no clock |
+| ACC-W22 | warning | a data pin has no `-associated_to_clocks` |
+| ACC-W24 | warning | a clock group of the IP is connected to asynchronous clocks |
+| ACC-W25 | warning | a pin has no `set_port` |
+| ACC-W27 | warning | RDC into a pin (clause 5): a source element is cleared by a reset that is not in the pin's `-associated_to_reset` or in its `set_reset_group` |
+| ACC-I22 | info | the same RDC, but the pin declares `-rdc_control` (scenario 4) |
+| ACC-E23 | error | an `rdc_control` pin is generated in another reset domain than its receiving logic (structural requirement a) |
+| ACC-E24 | error | an `rdc_control` pin is derived from an asynchronous reset (structural requirement a) |
+
+An `internal_sync` pin resolves the RDC (scenario 1). The singular spelling `-associated_from_clock` used in the clause 5 examples is read as the plural form (ACC-W04). `-blocking_polarity` also accepts `low`/`high`, as those examples write it.
+
+A virtual clock (`-type virtual_clock`) is internal to the IP and is taken as asynchronous to every source.
+
+**Export (`q3acdc abstract <manifest> [--out ip.tcl]`).** This writes the abstraction of the top of an analysed block:
+
+| Port kind | What is written |
+|---|---|
+| Clocks | `-type clock` |
+| Resets | `-type async_reset`, with `-polarity` from the reset pins it drives and `-associated_to_clocks` |
+| Data inputs | `-associated_to_clocks` and `-associated_to_reset` of the receiving elements |
+| Inputs whose every crossing is safe | `-logic internal_sync` |
+| Inputs with an input delay | `-associated_from_clocks` |
+| Static inputs | `-cdc_static` |
+| Constant inputs | `-constant` |
+| Inputs with no load / with loads that reach nothing | `-ignore hanging` / `-ignore blocked` |
+| Feedthrough inputs | `-associated_outputs` |
+| Data outputs | `-associated_from_clocks` and `-associated_from_reset` of the driving elements, and `-logic combo` behind logic |
+
+In addition:
+- Clocks that are not defined on a port are written as virtual clocks.
+- Synchronous clocks are written as clock groups.
+- The bits of a bus are merged when their attributes are equal.
+
+**SVA (clause 8, `q3acdc sva <ip.tcl> [--out ip_sva.sv]`).** This writes one checker module and one `bind` per module of the abstraction. Port widths are `$bits` of the bound instance, so an abstraction without ranges is enough.
+
+The assertions run on the destination clock and its `-sampling_edge`, and are disabled while the port's receiver reset is asserted:
+
+| Attribute | Assertion |
+|---|---|
+| `internal_sync` | a change is held for the two following destination cycles (four edges, §8.2) |
+| `hamming1` | `$onehot0` of the change |
+| Data qualified by a control | stable `-cdc_control_setup` cycles before the control enables the crossing and `-cdc_control_hold` cycles after it disables it (§8.3); a negative margin gives a comment and no assertion |
+| `-cdc_static` | `$stable` at each clock edge |
+| `-constant` | a deferred immediate assertion |
+| `set_reset_assertion_sequence` | the order of the resets |
+| `-type rdc_control` with `-rdc_data_from_reset` | in the blocking state (`-blocking_polarity`) when that reset is asserted (clause 5, requirement b) |
+
+**Tests:**
+- Parser, writer, ranges and errors: 4 unit tests, plus 2 SVA unit tests.
+- Corpus case `p1/A02` (clause 5): ACC-W27, ACC-I22 and ACC-E21 in the good integration; ACC-E23 and ACC-E24 in the bad one.
+- Corpus case `p1/A01`, with three manifests:
+  - the IP block alone;
+  - the top with the IP's RTL (flat);
+  - the top with the exported `ipb.tcl`.
+
+  The abstract run gives the same verdicts as the flat run: ACC-E20 on `bus` where the flat run has CDC-U01 into `q_b`, ACC-I20 on `d_sync` where it has CDC-S01, and CDC-U01/S01 identical on the IP outputs. The slow oracle also knows the declared output domains.
+- `tests/accellera.rs` (8 tests):
+  - the export is byte-identical to the checked-in `ipb.tcl` and reads back unchanged;
+  - removing `internal_sync` gives ACC-E20;
+  - a wrong clock group gives ACC-W24;
+  - output domains follow the abstraction;
+  - constants, undescribed pins and missing clocks are reported;
+  - format errors stop the run;
+  - ACC-W26 (but not with `-hamming1`);
+  - ACC-I21;
+  - SVA of the checked-in abstraction;
+  - `set_reset_group` removes the RDC.
+
+**IP-XACT form (clause 7, draft).** `q3acdc ipxact <ip.tcl> [--out file.xml]` writes an IEEE 1685-2022 component with the clause 7 vendor extensions. The element structure follows the schema figures 31 to 37:
+- each port carries `accellera-cdc:wire/wireCDCDef` with one of `data`, `clock`, `asyncReset`, `cdcControl` or `rdcControl`;
+- references are `clockPortReference`, `resetPortReference`, `inputPortReference` and `outputPortReference`;
+- clock groups go in `accellera-cdc:component/componentCDCDef/clockGroups`;
+- virtual clocks and resets are `phantom` ports; the clock, reset and data qualifiers are set.
+
+The standard publishes no namespace URI and no XSD for the `accellera-cdc` prefix. The file therefore uses the placeholder `urn:q3acdc:draft:accellera-cdc:1.0` and says so in its header. Attributes that the clause 7 schema has no element for (for example `-hamming1`, `-cdc_control_setup`/`_hold`, reset groups and assertion sequences) are kept in an XML comment, never dropped. The Tcl form stays the complete description. Golden file: `corpus/p1/A01/ipb.xml`.
+
+**SVA in a simulator.** Corpus case `p1/A03` binds the SVA of an abstraction that uses every assertion kind to a closed box and simulates it with Verilator 5.050 (`corpus/p1/A03/sim.sh`):
+- `tb_ok.sv` meets every attribute: 0 failures;
+- `tb_bad.sv` has one violation per kind: each of the 9 assertions fails first at the expected time (`expected_bad.txt`).
+
+The simulation found and fixed two generator bugs:
+- Verilator rejects `$stable(x) [*N]`, so the run is now written as `$stable(x) ##1 $stable(x)`;
+- the hold check used `|=>` and missed data changing on the same edge the control drops. It now uses `|->`, symmetric with the setup check.
+
+A test keeps `p1/A03/ipc_sva.sv` equal to what `q3acdc sva` writes.
+
 ## 4. Benchmark (same machine and design as P0)
 
 > Note: while these measurements were taken, the machine was also running other heavy applications. Identical runs varied by up to 2×, so the numbers below are best-of-several or ratios, not absolute values.
@@ -423,10 +559,10 @@ Tested locally on Windows: the zip is 1.2 MB; the packaged `q3acdc.exe` imports 
 | GPUI GUI | **Done** (§3.4): `q3acdc-gui` draws the `q3acdc-view` models (crossings, findings, source, clock map, templates, waveform, schematic, waiver editor). It is a separate workspace, so the core stays std-only. It has been run on Windows only |
 | Synchronizer DSL / tree automaton (brainstorm §3.3) | **Done** for the first-stage schemes (§3.5): rule file + bottom-up tree automaton. The NFF chain length is still counted by the chain walker. Template proofs (P3): **done** (§3.7) |
 | Unified taint engine (brainstorm §3.4) | **Done** (§3.6): τ carries the three `meta` sources (CDC capture, RDC receiver, glitching cone before a first stage); R01 and RDC-C01 are queries on one σ engine and agree with naive oracles; τ is shown in the schematic. The glitch decision itself stays the exact ternary/SAT check of §3.1 |
-| Accellera CDC 1.0 | Not done. The tool will not invent this syntax without the official specification |
+| Accellera CDC 1.0 | **Done** (§3.8). Tcl format: reader, validator and writer. Import as IP abstractions with integration checks (ACC-E20…W27), export (`q3acdc abstract`), SVA (`q3acdc sva`, simulated in Verilator) and IP-XACT (`q3acdc ipxact`). Deviations: the IP-XACT namespace is a placeholder (the standard publishes none); the export does not infer `rdc_control` |
 | Hierarchical summary | **Done** as a per-block roll-up of findings and crossings (the block of a finding is that of its destination object, counted for every enclosing block; waived findings are counted separately). Text output lists the 10 blocks with the most errors/warnings |
 | Incremental analysis | **Done** for reruns of the same design: whole-run cache with file dependencies, and a formal-result cache keyed by model structure (§3.2) |
-| Abstract block models | **Done** in the tool's own text format (§3.3). Import and export in the Accellera CDC/RDC 1.0 format waits for that specification |
+| Abstract block models | **Done** in the tool's own text format (§3.3), and as Accellera CDC 1.0 Tcl abstractions (§3.8) |
 | Slow oracle for P0-VER | **Done** (§2.4): naive path-enumeration extractor; equal to the engine on the corpus and on random netlists. It found one engine bug, now fixed |
 | CLI | `--text -` used to print the report twice (once as the file, once as the console summary). Fixed |
 | CI | `ci.yml` runs `cargo test --workspace`, so it already covers `q3acdc-sat`, `q3acdc-check`, `q3acdc-mc` and `q3acdc-hdl`. It has not run yet because the repo has no remote |

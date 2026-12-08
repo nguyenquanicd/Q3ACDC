@@ -1,0 +1,5 @@
+q3acdc 1
+top "top_bad"
+rtl "top_bad.v"
+sdc "top.sdc"
+accellera "ipr.tcl"
