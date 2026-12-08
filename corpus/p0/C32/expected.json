@@ -1,0 +1,1 @@
+{ "exit_code": 0, "check_rules": ["RST-I01"], "findings": [ { "rule": "RST-I01", "objects": ["rst_a_n"] }, { "rule": "RST-I01", "objects": ["rst_b_n"] } ] }

@@ -1,0 +1,12 @@
+[package]
+name = "q3acdc-domain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+q3acdc-base = { path = "../q3acdc-base" }
+q3acdc-text = { path = "../q3acdc-text" }
+q3acdc-sir = { path = "../q3acdc-sir" }
+q3acdc-sdc = { path = "../q3acdc-sdc" }

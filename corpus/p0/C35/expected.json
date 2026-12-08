@@ -1,0 +1,1 @@
+{ "exit_code": 2, "findings": [ { "rule": "SDC-E02", "objects": [], "loc": "c.sdc:3:1" } ] }

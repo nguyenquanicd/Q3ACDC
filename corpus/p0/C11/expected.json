@@ -1,0 +1,11 @@
+{ "exit_code": 0, "crossings": 8, "groups": 1, "findings": [
+  { "rule": "CDC-S01", "objects": ["src[0]", "s1[0]"] },
+  { "rule": "CDC-S01", "objects": ["src[1]", "s1[1]"] },
+  { "rule": "CDC-S01", "objects": ["src[2]", "s1[2]"] },
+  { "rule": "CDC-S01", "objects": ["src[3]", "s1[3]"] },
+  { "rule": "CDC-S01", "objects": ["src[4]", "s1[4]"] },
+  { "rule": "CDC-S01", "objects": ["src[5]", "s1[5]"] },
+  { "rule": "CDC-S01", "objects": ["src[6]", "s1[6]"] },
+  { "rule": "CDC-S01", "objects": ["src[7]", "s1[7]"] },
+  { "rule": "CDC-F02", "objects": ["src", "s1"] }
+] }

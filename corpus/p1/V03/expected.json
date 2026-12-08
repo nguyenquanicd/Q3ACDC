@@ -1,0 +1,7 @@
+{ "exit_code": 1, "crossings": 5, "findings": [
+  { "rule": "CDC-S01", "objects": ["u_p.p.v", "u_c.v1"] },
+  { "rule": "CDC-U01", "objects": ["u_p.p.d[0]", "u_c.dq[0]"] },
+  { "rule": "CDC-U01", "objects": ["u_p.p.d[1]", "u_c.dq[1]"] },
+  { "rule": "CDC-U01", "objects": ["u_p.p.d[2]", "u_c.dq[2]"] },
+  { "rule": "CDC-U01", "objects": ["u_p.p.d[3]", "u_c.dq[3]"] }
+] }

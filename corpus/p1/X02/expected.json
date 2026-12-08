@@ -1,0 +1,4 @@
+{ "exit_code": 0, "findings": [
+  { "rule": "CDC-S01", "objects": ["src", "s1"] },
+  { "rule": "CDC-S01", "objects": ["src", "t1"] },
+  { "rule": "CDC-T01", "objects": ["src", "s1"] } ] }

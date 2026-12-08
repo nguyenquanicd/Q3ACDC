@@ -1,0 +1,20 @@
+[package]
+name = "q3acdc-check"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Independent proof checker: deliberately shares no code with the solver.
+[dependencies]
+
+[[bin]]
+name = "q3acdc-check"
+path = "src/main.rs"
+
+[lib]
+name = "q3acdc_check"
+path = "src/lib.rs"
+
+[dev-dependencies]
+q3acdc-sat = { path = "../q3acdc-sat" }

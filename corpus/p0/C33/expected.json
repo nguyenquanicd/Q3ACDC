@@ -1,0 +1,1 @@
+{ "exit_code": 1, "findings": [ { "rule": "NET-W04", "objects": ["u_bb"] }, { "rule": "CDC-U01", "objects": ["u_bb", "dst"] } ] }

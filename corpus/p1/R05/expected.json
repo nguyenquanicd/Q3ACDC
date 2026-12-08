@@ -1,0 +1,4 @@
+{ "exit_code": 1, "findings": [
+  { "rule": "CDC-U02", "objects": ["d", "l"] },
+  { "rule": "CLK-W05", "objects": ["inferred:en"] },
+  { "rule": "HDL-W03", "objects": ["l"] } ] }

@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/q3acdc-base",
+    "crates/q3acdc-text",
+    "crates/q3acdc-netlist",
+    "crates/q3acdc-hdl",
+    "crates/q3acdc-sdc",
+    "crates/q3acdc-sir",
+    "crates/q3acdc-domain",
+    "crates/q3acdc-cdc",
+    "crates/q3acdc-report",
+    "crates/q3acdc-app",
+    "crates/q3acdc-bench",
+    "crates/q3acdc-sat",
+    "crates/q3acdc-check",
+    "crates/q3acdc-mc",
+    "crates/q3acdc-view",
+]
+# The GPUI GUI is a workspace of its own (third-party dependencies).
+exclude = ["crates/q3acdc-gui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "LicenseRef-Q3ACDC-Proprietary"
+publish = false
+
+# P0-PRD-02: no external dependencies. Only path dependencies between workspace crates.
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+
+[profile.test]
+opt-level = 1

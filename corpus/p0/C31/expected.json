@@ -1,0 +1,1 @@
+{ "exit_code": 0, "findings": [ { "rule": "NET-I01", "objects": ["f2"] } ] }

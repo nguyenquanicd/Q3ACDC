@@ -1,0 +1,1 @@
+q3_cdc_input_domain -clock clk [get_ports {rst_a_n rst_b_n}]

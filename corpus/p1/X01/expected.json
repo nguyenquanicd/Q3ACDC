@@ -1,0 +1,5 @@
+{ "exit_code": 1, "check_rules": ["RDC-S01"], "findings": [
+  { "rule": "RDC-A02", "objects": ["soft_rst", "clk_a"] },
+  { "rule": "RDC-C01", "objects": ["tx", "rx"] },
+  { "rule": "RDC-G01", "objects": ["r2", "sw_n", "comb_rst_n"] },
+  { "rule": "RDC-S01", "objects": ["r2", "clk_a"] } ] }

@@ -1,0 +1,34 @@
+# Synchronizer schemes at the first stage of a crossing (brainstorm §3.3).
+#
+#   scheme <name> <pattern>
+#   pattern := LABEL [ '(' PIN '=' pattern { ',' PIN '=' pattern } ')' ] [ '@' var ]
+#            | '_' [ '@' var ]
+#
+# Rules are tried as one deterministic bottom-up tree automaton; when several
+# match, the first one in this file wins. Pins a pattern does not name are
+# wildcards. Buffers are transparent. `@var` binds the matched node's net
+# for the scheme's action.
+#
+# The tree of a destination cell:
+#   FLOP | LATCH | SYNC | OTHER                    the cell
+#     E = ACTIVE | INACTIVE                        flop enable (constant 1 is inactive)
+#     D = MUX2 | SIG | NONE                        what drives D, through buffers
+#       MUX2: S = LIVE | CONST | NONE              mux select
+#             A, B = SELF | SIG                    SELF: the cell's own Q
+
+# data-hold capture (MCP / handshake): the control decides when D is sampled
+scheme hold     FLOP(E=ACTIVE@ctl)
+scheme hold     FLOP(D=MUX2(S=LIVE@ctl, A=SELF))
+scheme hold     FLOP(D=MUX2(S=LIVE@ctl, B=SELF))
+
+# a latch is not a synchronizer stage
+scheme latch    LATCH
+
+# a library synchronizer cell (stages from its Liberty/`q3_cdc_sync_cell` model)
+scheme lib_sync SYNC
+
+# a flop: first stage of an N-flop chain, counted forward from here
+scheme nff      FLOP
+
+# anything else captures the crossing without a synchronizer
+scheme none     _

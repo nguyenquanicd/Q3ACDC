@@ -1,0 +1,7 @@
+{ "exit_code": 0, "findings": [
+  { "rule": "CDC-F01", "objects": ["gray", "q1"] },
+  { "rule": "CDC-S01", "objects": ["gray[0]", "q1[0]"] },
+  { "rule": "CDC-S01", "objects": ["gray[1]", "q1[1]"] },
+  { "rule": "CDC-S01", "objects": ["gray[2]", "q1[2]"] },
+  { "rule": "CDC-S01", "objects": ["gray[3]", "q1[3]"] },
+  { "rule": "CDC-S06", "objects": ["gray", "q1"] } ] }

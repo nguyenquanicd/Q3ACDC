@@ -1,0 +1,10 @@
+{ "exit_code": 1, "crossings": 6, "findings": [
+  { "rule": "CDC-S01", "objects": ["m_a[4]", "v1"] },
+  { "rule": "CDC-S05", "objects": ["m_a[0]", "dout[0]"] },
+  { "rule": "CDC-S05", "objects": ["m_a[1]", "dout[1]"] },
+  { "rule": "CDC-S05", "objects": ["m_a[2]", "dout[2]"] },
+  { "rule": "CDC-S05", "objects": ["m_a[3]", "dout[3]"] },
+  { "rule": "CDC-U01", "objects": ["pp[2]", "x_b"] },
+  { "rule": "NET-I01", "objects": ["pp[1]"] },
+  { "rule": "NET-I01", "objects": ["pp[3]"] }
+] }

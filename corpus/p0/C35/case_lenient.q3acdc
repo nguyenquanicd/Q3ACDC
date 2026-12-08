@@ -1,0 +1,5 @@
+q3acdc 1
+top "t"
+netlist "nl.v"
+sdc "c.sdc"
+option sdc_mode lenient

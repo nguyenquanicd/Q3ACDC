@@ -1,0 +1,11 @@
+{ "exit_code": 0, "findings": [
+  { "rule": "CDC-S01", "objects": ["r2", "a1"] },
+  { "rule": "CDC-S01", "objects": ["req", "r1"] },
+  { "rule": "CDC-S05", "objects": ["data[0]", "q[0]"] },
+  { "rule": "CDC-S05", "objects": ["data[1]", "q[1]"] },
+  { "rule": "CDC-S05", "objects": ["data[2]", "q[2]"] },
+  { "rule": "CDC-S05", "objects": ["data[3]", "q[3]"] },
+  { "rule": "CDC-S05", "objects": ["data[4]", "q[4]"] },
+  { "rule": "CDC-S05", "objects": ["data[5]", "q[5]"] },
+  { "rule": "CDC-S05", "objects": ["data[6]", "q[6]"] },
+  { "rule": "CDC-S05", "objects": ["data[7]", "q[7]"] } ] }

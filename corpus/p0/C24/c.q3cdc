@@ -1,0 +1,1 @@
+q3_cdc_input_domain -clock clk_b [get_ports din]

@@ -1,0 +1,5 @@
+{ "exit_code": 1, "crossings": 2, "findings": [
+  { "rule": "CDC-U01", "objects": ["a[1]", "q[1]"] },
+  { "rule": "CDC-U01", "objects": ["a[3]", "q[3]"] },
+  { "rule": "NET-I01", "objects": ["a[0]"] },
+  { "rule": "NET-I01", "objects": ["a[2]"] } ] }

@@ -1,0 +1,12 @@
+{ "exit_code": 1, "findings": [
+  { "rule": "CDC-S01", "objects": ["a1", "u_blk.s1"] },
+  { "rule": "CDC-U01", "objects": ["a2", "u_blk.r1"] },
+  { "rule": "CDC-U01", "objects": ["u_blk.dout", "q"] },
+  { "rule": "CDC-U01", "objects": ["u_blk.cnt[0]", "u_blk.cnt_b[0]"] },
+  { "rule": "CDC-U01", "objects": ["u_blk.cnt[1]", "u_blk.cnt_b[1]"] },
+  { "rule": "CDC-U01", "objects": ["u_blk.cnt[2]", "u_blk.cnt_b[2]"] },
+  { "rule": "CDC-U01", "objects": ["u_blk.cnt[3]", "u_blk.cnt_b[3]"] },
+  { "rule": "RDC-A01", "objects": ["rst_n", "B"] },
+  { "rule": "RDC-A01", "objects": ["rst_n", "C"] },
+  { "rule": "RDC-C01", "objects": ["u_blk.s2", "u_blk.dout"] }
+] }

@@ -1,0 +1,13 @@
+[package]
+name = "q3acdc-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+q3acdc-text = { path = "../q3acdc-text" }
+
+[[bin]]
+name = "q3acdc-bench"
+path = "src/main.rs"

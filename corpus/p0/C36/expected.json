@@ -1,0 +1,1 @@
+{ "exit_code": 2, "findings": [ { "rule": "NET-E01", "objects": [], "loc": "nl.v:4:20" } ] }

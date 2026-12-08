@@ -1,0 +1,30 @@
+[package]
+name = "q3acdc-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+q3acdc-base = { path = "../q3acdc-base" }
+q3acdc-text = { path = "../q3acdc-text" }
+q3acdc-netlist = { path = "../q3acdc-netlist" }
+q3acdc-sdc = { path = "../q3acdc-sdc" }
+q3acdc-sir = { path = "../q3acdc-sir" }
+q3acdc-domain = { path = "../q3acdc-domain" }
+q3acdc-cdc = { path = "../q3acdc-cdc" }
+q3acdc-report = { path = "../q3acdc-report" }
+q3acdc-hdl = { path = "../q3acdc-hdl" }
+q3acdc-mc = { path = "../q3acdc-mc" }
+q3acdc-sat = { path = "../q3acdc-sat" }
+
+[[bin]]
+name = "q3acdc"
+path = "src/main.rs"
+
+[lib]
+name = "q3acdc_app"
+path = "src/lib.rs"
+
+[dev-dependencies]
+q3acdc-check = { path = "../q3acdc-check" }

@@ -1,0 +1,38 @@
+q3acdc-model 1
+module	blk
+summary	4	2	3
+port	clk_b	in	0
+port	clk_c	in	1
+port	rst_n	in	2
+port	din	in	3
+port	raw	in	4
+port	ft_in	in	5
+port	dout	out	6
+port	ft_out	out	7
+port	cnt_o	out	8 9 10 11
+net	0	blk/blk.sv:2:13	clk_b	=
+net	1	blk/blk.sv:2:32	clk_c	=
+net	2	blk/blk.sv:2:51	rst_n	=
+net	3	blk/blk.sv:3:13	din	=
+net	4	blk/blk.sv:3:30	raw	=
+net	5	blk/blk.sv:3:47	ft_in	=
+net	6	blk/blk.sv:4:13	dout	=
+net	7	blk/blk.sv:4:32	ft_out	=	ft_out$n1	=
+net	8	blk/blk.sv:4:53	cnt_b[3]	=	cnt_o[3]	=
+net	9	blk/blk.sv:4:53	cnt_b[2]	=	cnt_o[2]	=
+net	10	blk/blk.sv:4:53	cnt_b[1]	=	cnt_o[1]	=
+net	11	blk/blk.sv:4:53	cnt_b[0]	=	cnt_o[0]	=
+net	12	blk/blk.sv:6:9	s1	=
+net	13	blk/blk.sv:6:13	s2	=
+net	14	blk/blk.sv:11:9	r1	=
+cell	flop:pos	s1	=	q3_dffr	0	blk/blk.sv:7:3	clk:0:CK	d:3:D	rstn:2:RN	q:12:Q
+cell	flop:pos	s2	=	q3_dffr	0	blk/blk.sv:7:3	clk:0:CK	d:12:D	rstn:2:RN	q:13:Q
+cell	flop:pos	r1	=	q3_dff	0	blk/blk.sv:12:3	clk:0:CK	d:4:D	q:14:Q
+cell	flop:pos	cnt_b[0]	=	q3_dff	0	blk/blk.sv:18:3	clk:0:CK	d:11:D	q:11:Q
+cell	flop:pos	cnt_b[1]	=	q3_dff	0	blk/blk.sv:18:3	clk:0:CK	d:10:D	q:10:Q
+cell	flop:pos	cnt_b[2]	=	q3_dff	0	blk/blk.sv:18:3	clk:0:CK	d:9:D	q:9:Q
+cell	flop:pos	cnt_b[3]	=	q3_dff	0	blk/blk.sv:18:3	clk:0:CK	d:8:D	q:8:Q
+cell	flop:pos	dout	=	q3_dff	0	blk/blk.sv:21:3	clk:0:CK	d:6:D	q:6:Q
+cell	comb:Inv	ft_out$g2	=	q3_inv	1	blk/blk.sv:23:19	in:5:A	out:7:Y
+cell	blackbox	$model_sink	=	$model_sink	1	-	bbin:14:I0	bbin:13:I1
+end

@@ -1,0 +1,144 @@
+# Q3ACDC release packages (brainstorm §0 "Đóng gói", roadmap P4).
+# On a tag v*: build and package every platform with packaging/package.sh, sign
+# and notarize where the certificates are configured, and publish a GitHub
+# release with the archives and one SHA256SUMS. workflow_dispatch builds the
+# packages as artifacts only.
+#
+# Signing turns on when these repository secrets exist (unsigned otherwise):
+#   Windows: WINDOWS_CERT_PFX (base64 of the .pfx), WINDOWS_CERT_PASSWORD
+#   macOS:   MACOS_CERT_P12 (base64 of a Developer ID Application .p12),
+#            MACOS_CERT_PASSWORD, MACOS_SIGN_IDENTITY ("Developer ID Application: ...")
+#   notarization (macOS, after signing): APPLE_ID, APPLE_TEAM_ID, APPLE_APP_PASSWORD
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest,   name: windows-x86_64,  args: '' }
+          - { os: ubuntu-latest,    name: linux-x86_64,    args: '' }
+          - { os: ubuntu-24.04-arm, name: linux-aarch64,   args: '' }
+          - { os: ubuntu-latest,    name: linux-x86_64-musl, args: '--target x86_64-unknown-linux-musl', musl: true }
+          - { os: macos-latest,     name: macos-universal, args: '--universal', mac: true }
+    runs-on: ${{ matrix.os }}
+    env:
+      HAS_WIN_CERT: ${{ secrets.WINDOWS_CERT_PFX != '' }}
+      HAS_MAC_CERT: ${{ secrets.MACOS_CERT_P12 != '' }}
+      HAS_NOTARY: ${{ secrets.APPLE_ID != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.musl && 'x86_64-unknown-linux-musl' || (matrix.mac && 'aarch64-apple-darwin,x86_64-apple-darwin' || '') }}
+      - name: musl tools
+        if: matrix.musl
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Windows signing setup
+        if: runner.os == 'Windows' && env.HAS_WIN_CERT == 'true'
+        shell: pwsh
+        env:
+          CERT: ${{ secrets.WINDOWS_CERT_PFX }}
+          PASS: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP 'cert.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERT))
+          $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' |
+            Sort-Object FullName | Select-Object -Last 1
+          $sh = Join-Path $env:RUNNER_TEMP 'sign.sh'
+          $tool = $signtool.FullName -replace '\\', '/'
+          $p = $pfx -replace '\\', '/'
+          Set-Content -NoNewline -Path $sh -Value "#!/usr/bin/env bash`nset -e`n`"$tool`" sign /f `"$p`" /p `"`$Q3ACDC_CERT_PASS`" /fd sha256 /tr http://timestamp.digicert.com /td sha256 `"`$1`"`n"
+          "Q3ACDC_SIGN_CMD=bash $($sh -replace '\\', '/')" >> $env:GITHUB_ENV
+          "Q3ACDC_CERT_PASS=$env:PASS" >> $env:GITHUB_ENV
+
+      - name: macOS signing setup
+        if: matrix.mac && env.HAS_MAC_CERT == 'true'
+        env:
+          CERT: ${{ secrets.MACOS_CERT_P12 }}
+          PASS: ${{ secrets.MACOS_CERT_PASSWORD }}
+          IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          kc="$RUNNER_TEMP/build.keychain"
+          kcpass=$(uuidgen)
+          echo "$CERT" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$kcpass" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kcpass" "$kc"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$PASS" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpass" "$kc"
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          printf '#!/usr/bin/env bash\nset -e\ncodesign --force --options runtime --timestamp --keychain "%s" -s "%s" "$1"\n' "$kc" "$IDENTITY" > "$RUNNER_TEMP/sign.sh"
+          echo "Q3ACDC_SIGN_CMD=bash $RUNNER_TEMP/sign.sh" >> "$GITHUB_ENV"
+
+      - name: package
+        shell: bash
+        run: packaging/package.sh ${{ matrix.args }}
+
+      - name: verify signatures
+        if: (runner.os == 'Windows' && env.HAS_WIN_CERT == 'true') || (matrix.mac && env.HAS_MAC_CERT == 'true')
+        shell: bash
+        run: |
+          for b in dist/q3acdc-*/bin/*; do
+            if [ "$RUNNER_OS" = Windows ]; then
+              powershell -NoProfile -Command "if ((Get-AuthenticodeSignature '$b').Status -ne 'Valid') { exit 1 }"
+            else
+              codesign --verify --strict --verbose=2 "$b"
+            fi
+          done
+
+      - name: notarize (macOS)
+        if: matrix.mac && env.HAS_MAC_CERT == 'true' && env.HAS_NOTARY == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          ditto -c -k --keepParent dist/q3acdc-*/bin "$RUNNER_TEMP/notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" --wait \
+            --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD"
+
+      - name: collect
+        shell: bash
+        run: |
+          mkdir -p out
+          mv dist/*.zip dist/*.tar.gz out/ 2>/dev/null || true
+          mv dist/SHA256SUMS "out/sums-${{ matrix.name }}.txt"
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ matrix.name }}
+          path: out/*
+
+  publish:
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: out
+      - name: checksums
+        run: |
+          cd out
+          cat sums-*.txt | sort -k2 > SHA256SUMS
+          rm sums-*.txt
+          sha256sum -c SHA256SUMS
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" out/* --repo "$GITHUB_REPOSITORY" --title "Q3ACDC $GITHUB_REF_NAME" --generate-notes

@@ -1,0 +1,75 @@
+# Q3ACDC — Báo cáo % hoàn thành theo mốc
+
+Cập nhật: 2026-12-08. Mốc lấy từ lộ trình `Q3ACDC_BRAINSTORM.md` §7.
+
+**Cách tính:** mỗi hạng mục trong cột "Nội dung" của một mốc được tính 1 điểm. Xong = 1, xong một phần = 0,5, chưa làm = 0. % của mốc = tổng điểm / số hạng mục. % tổng = trung bình 5 mốc. Tiêu chí xong của mốc được ghi riêng ở cột cuối.
+
+## Tổng quan
+
+| Mốc | % | Đạt tiêu chí xong? | Còn lại |
+|---|---|---|---|
+| **P0** | **100%** | Có (corpus 100%; benchmark 1M cell; P0-VER-01…05) | — |
+| **P1** | **100%** | Có (mutant 100%, metamorphic ổn định; GUI GPUI chạy được: crossing browser, source view, clock map) | — |
+| **P2** | **100%** | Có (mọi `SAFE_COMB` kiểm lại được bằng DRAT) | — |
+| **P3** | **86%** | Gần đủ (phân tích tăng dần có; witness xem được trong GUI GPUI) | Accellera 1.0 |
+| **P4** | **67%** | Chưa (mới đo trên Windows) | 100M cell; chạy CI/ký/notarize trên 3 OS |
+| **Tổng** | **90%** | | |
+
+## Chi tiết từng mốc
+
+### P0 — 100%
+Workspace, reader netlist + Liberty, SDC subset, lattice domain, liệt kê crossing, nhận diện 2FF, report JSON, benchmark 1M cell: tất cả xong. Oracle chậm P0-VER-01 xong ngày 2026-12-08 (tìm và sửa 1 lỗi engine).
+
+### P1 — 100% (8 / 8)
+| Hạng mục | Điểm | Ghi chú |
+|---|---|---|
+| Front-end RTL Verilog-2005 + elaboration đa module | 1 | |
+| DSL/tree automaton nhận diện synchronizer | 1 | File quy tắc `schemes.q3rules` biên dịch thành tree automaton bottom-up tất định; phân loại tầng đầu (hold, latch, lib_sync, nff). Giống hệt bộ nhận diện cũ trên 372 + 2.623 cell; report 1M/2M/10M giống từng byte. Độ dài chuỗi NFF vẫn đếm bằng bộ duyệt chuỗi |
+| Taint metastability hợp nhất | 1 | τ có đủ 3 nguồn `meta` của §3.4: flop bắt crossing (CDC), flop nhận reset domain crossing (RDC), tầng đầu sau cone có thể glitch. Một engine σ duy nhất: R01 và RDC-C01 đều là truy vấn trên σ, khớp oracle duyệt đường (1.183 cặp RDC trên 40 netlist ngẫu nhiên). Quyết định glitch vẫn dùng ternary/SAT chính xác (§3.1). Report 1M/2M/10M giống từng byte |
+| Ternary glitch | 1 | |
+| Gom nhóm | 1 | |
+| Waiver | 1 | |
+| Report HTML | 1 | Cả SARIF |
+| GUI GPUI tối thiểu (crossing browser, source view, clock map) | 1 | `q3acdc-gui` (GPUI 0.2.2, workspace riêng nên lõi vẫn chỉ dùng std). Mở manifest (chạy phân tích) hoặc report JSON. Đã chạy và kiểm tra bằng ảnh chụp trên Windows |
+
+### P2 — 100% (4 / 4)
+SAT CDCL + DRAT + `q3acdc-check`; RDC; MTBF; mở rộng SystemVerilog.
+
+### P3 — 86% (6 / 7)
+| Hạng mục | Điểm | Ghi chú |
+|---|---|---|
+| `q3acdc-mc` (BMC, k-induction, PDR) | 1 | |
+| Formal đa clock | 1 | |
+| Chứng minh template | 1 | Mỗi template (`nff:N`, 3 quy tắc hold) chứng minh một lần bằng k-induction, mọi obligation có DRAT đã kiểm; chứng thư theo hash. Crossing an toàn ghi template trong report và kế thừa bằng chứng. `q3acdc templates --out` xuất CNF + DRAT, `q3acdc-check` kiểm lại độc lập. `lib_sync` là giả định theo khai báo (không thấy bên trong cell) |
+| Tóm tắt phân cấp | 1 | Cả block model (ILM) |
+| Accellera CDC/RDC 1.0 | 0 | Chờ bản đặc tả chính thức |
+| GUI: schematic cone, waveform witness, waiver editor | 1 | Có trong `q3acdc-gui`: schematic cone tô màu taint, waveform của counterexample F02, waiver editor (gõ lý do, kiểm tra hợp lệ, xem trước số finding bị waive, ghi vào file `--waivers`). Thêm tab Templates hiển thị chứng thư |
+| Phân tích tăng dần (tiêu chí) | 1 | `--cache` |
+
+### P4 — 67% (2 / 3)
+| Hạng mục | Điểm | Ghi chú |
+|---|---|---|
+| Song song | 1 | Report giống nhau từng byte với 1/4/8 luồng |
+| Scale 10–100M cell | 0,5 | 10M: 37–45 s, 2,8 GB. 100M cần máy ≈ 27 GB RAM |
+| Đóng gói đủ Windows/Linux/macOS (ký, notarize, installer) | 0,5 | Gói + installer xong, workflow ký/notarize sẵn sàng; mới chạy thật trên Windows; cần chứng thư số và git remote |
+
+## Việc cần chủ dự án
+
+| Việc | Mở khóa |
+|---|---|
+| Cung cấp đặc tả Accellera CDC 1.0 | P3 Accellera |
+| Chứng thư ký Windows/macOS + git remote | P4 ký, notarize, CI 3 OS |
+| Máy ≈ 27 GB RAM | P4 100M cell |
+
+Mọi hạng mục còn lại đều cần chủ dự án (bảng trên).
+
+## Lịch sử
+
+| Ngày | Tổng | P0 | P1 | P2 | P3 | P4 | Thay đổi chính |
+|---|---|---|---|---|---|---|---|
+| 2026-12-08 (6) | 90% | 100% | 100% | 100% | 86% | 67% | GUI GPUI `q3acdc-gui` (6 tab + waiver editor), chạy thật trên Windows |
+| 2026-12-08 (5) | 88% | 100% | 94% | 100% | 79% | 67% | Chứng minh template (P3): k-induction + DRAT, chứng thư theo hash, report ghi template cho mọi crossing an toàn |
+| 2026-12-08 (4) | 85% | 100% | 94% | 100% | 64% | 67% | RDC-C01 chuyển sang σ; τ nhận thêm nguồn `meta` từ RDC; oracle RDC. Taint hợp nhất xong |
+| 2026-12-08 (3) | 84% | 100% | 88% | 100% | 64% | 67% | Engine taint (τ, σ); R01 chuyển sang σ. Điểm P1 chưa đổi vì RDC và glitch chưa chuyển |
+| 2026-12-08 (2) | 84% | 100% | 88% | 100% | 64% | 67% | DSL quy tắc synchronizer + tree automaton (P1) |
+| 2026-12-08 | 82% | 100% | 81% | 100% | 64% | 67% | Báo cáo đầu tiên. Lần này thêm: oracle chậm P0-VER-01, đóng gói + installer, lớp dữ liệu GUI, witness, schematic cone |

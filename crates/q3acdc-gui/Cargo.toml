@@ -1,0 +1,28 @@
+# Q3ACDC GUI (brainstorm §7 P1/P3). A workspace of its own: GPUI is a
+# third-party crate, so it stays out of the std-only core workspace and its
+# Cargo.lock. The GUI only draws: every model comes from `q3acdc-view`.
+[workspace]
+
+[package]
+name = "q3acdc-gui"
+version = "0.1.0"
+edition = "2024"
+license = "LicenseRef-Q3ACDC-Proprietary"
+publish = false
+
+[[bin]]
+name = "q3acdc-gui"
+path = "src/main.rs"
+
+[dependencies]
+q3acdc-view = { path = "../q3acdc-view" }
+q3acdc-app = { path = "../q3acdc-app" }
+gpui = "0.2.2"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+debug = false
+codegen-units = 16

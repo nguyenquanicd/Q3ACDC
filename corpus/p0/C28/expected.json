@@ -1,0 +1,1 @@
+{ "exit_code": 0, "findings": [ { "rule": "CDC-S01", "objects": ["u_a.src_reg[0]", "u_b$1.u_c.s1"] } ] }

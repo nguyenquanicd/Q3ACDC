@@ -1,0 +1,5 @@
+q3acdc 1
+top "top"
+rtl "../M01/top.sv"
+rtl "../M01/blk/blk.sv"
+sdc "../M01/top.sdc"

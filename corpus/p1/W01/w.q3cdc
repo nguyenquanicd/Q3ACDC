@@ -1,0 +1,2 @@
+q3_cdc_waive -rule CDC-U01 -from a* -to q* -reason "q is a debug-only status bus, sampled by software"
+q3_cdc_waive -rule CDC-NET* -to nothing -reason "stale entry"

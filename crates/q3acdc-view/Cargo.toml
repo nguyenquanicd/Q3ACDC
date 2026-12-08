@@ -1,0 +1,16 @@
+[package]
+name = "q3acdc-view"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# View models of the GUI (brainstorm §7 P1 "GUI GPUI tối thiểu", P3 waiver
+# editor): everything the GPUI front end shows, computed from a report JSON
+# with std only. The GPUI crate only draws these models.
+
+[dependencies]
+q3acdc-text = { path = "../q3acdc-text" }
+
+[dev-dependencies]
+q3acdc-app = { path = "../q3acdc-app" }

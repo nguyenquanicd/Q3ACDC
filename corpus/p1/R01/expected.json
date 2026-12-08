@@ -1,0 +1,4 @@
+{ "exit_code": 0, "crossings": 1, "findings": [
+  { "rule": "CDC-S01", "objects": ["src", "s1"] },
+  { "rule": "RDC-A01", "objects": ["rst_n", "clk_a"] },
+  { "rule": "RDC-A01", "objects": ["rst_n", "clk_b"] } ] }

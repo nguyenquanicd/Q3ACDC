@@ -1,0 +1,7 @@
+{ "exit_code": 1, "findings": [
+  { "rule": "CDC-S01", "objects": ["a1", "u_blk.s1"] },
+  { "rule": "CDC-U01", "objects": ["a2", "u_blk.r1"], "loc": "blk/blk.sv:12:3" },
+  { "rule": "CDC-U01", "objects": ["u_blk.dout", "q"] },
+  { "rule": "RDC-A01", "objects": ["rst_n", "B"] },
+  { "rule": "MODEL-I01", "objects": ["u_blk"] }
+] }

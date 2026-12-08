@@ -1,0 +1,1658 @@
+//! Crossing extraction and synchronizer recognition (spec §8.6–8.8).
+//!
+//! Phase 1: forward bitset of source clocks over the combinational network.
+//! Phase 2: per destination, iterative backward DFS of the data cone
+//! (epoch-marked), then classification of the receiving structure.
+
+pub mod mtbf;
+pub mod rdc;
+pub mod scheme;
+pub mod taint;
+
+use q3acdc_base::par::par_map_with;
+use q3acdc_base::{Fingerprint, Hasher128};
+use q3acdc_domain::{Domains, PortDomain, Rel};
+use q3acdc_sir::{CellKind, CombOp, NONE, Role, Sir};
+use q3acdc_text::{Diag, Loc};
+use scheme::{Matcher, Scheme, through_bufs};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+#[derive(Clone, Debug)]
+pub struct Crossing {
+    pub source: String,
+    pub dest: String,
+    pub source_clock: String,
+    pub dest_clock: String,
+    pub verdict: &'static str,
+    pub scheme: Option<&'static str>,
+    pub stages: u32,
+    pub rule: &'static str,
+    pub group: Fingerprint,
+    /// The proven template a safe crossing's synchronizer is an instance of
+    /// (brainstorm §3.3); `None` for violations.
+    pub template: Option<Template>,
+}
+
+/// A synchronizer template: proven once, inherited by every instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Template {
+    /// A chain of N flops on one clock, nothing between the stages.
+    Nff(u32),
+    /// Rule `i` of the scheme rules (a data-hold capture).
+    Rule(u16),
+    /// A library synchronizer cell (declared, not proven).
+    LibSync,
+}
+
+impl Template {
+    pub fn id(&self) -> String {
+        match self {
+            Template::Nff(n) => format!("nff:{n}"),
+            Template::Rule(i) => format!("rule:{}", i + 1),
+            Template::LibSync => "lib_sync".into(),
+        }
+    }
+}
+
+/// Certificate of one template, as the report shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TemplateCert {
+    pub id: String,
+    /// Hash of the template's source rule, netlist, constraints and property.
+    pub hash: String,
+    /// The scheme rule (and parameter) the template comes from.
+    pub source: String,
+    pub property: String,
+    /// "proven", "assumed" (declared library cell) or "failed".
+    pub status: &'static str,
+    pub engine: &'static str,
+    /// k-induction depth.
+    pub depth: usize,
+    /// UNSAT obligations, each with a checked DRAT proof.
+    pub obligations: usize,
+    /// Why a proof failed (empty otherwise).
+    pub note: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Group {
+    pub id: Fingerprint,
+    pub key: String,
+    pub bits: usize,
+    pub rule: &'static str,
+}
+
+#[derive(Clone, Debug)]
+pub struct Finding {
+    pub diag: Diag,
+    pub group: Option<Fingerprint>,
+    /// Index of the waiver (in `Constraints::waivers`) that covers this finding.
+    pub waiver: Option<u32>,
+}
+
+/// A bus whose bits cross through separate synchronizers: a coherency candidate.
+#[derive(Clone, Debug)]
+pub struct Bus {
+    pub source: String,
+    pub dest: String,
+    pub sdom: String,
+    /// Source register bits, LSB first.
+    pub src_cells: Vec<u32>,
+    pub loc: Loc,
+    /// `X[i] ^ X[i+1]` structure recognised at the source.
+    pub gray_structural: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CdcResult {
+    pub crossings: Vec<Crossing>,
+    pub groups: Vec<Group>,
+    pub findings: Vec<Finding>,
+    /// Multi-bit buses synchronized bit-by-bit with clean NFF chains.
+    pub buses: Vec<Bus>,
+    /// Synchronizer MTBF estimates, lowest first (filled by the caller via `mtbf::estimate`).
+    pub mtbf: Vec<mtbf::MtbfEntry>,
+    /// Counterexample traces of formal findings (filled by the caller).
+    pub witnesses: Vec<Witness>,
+    /// Metastability taint of every net (brainstorm §3.4).
+    pub taint: taint::Taint,
+    /// Recognised synchronizer chains.
+    pub chains: Vec<Chain0>,
+    /// Certificates of the templates the safe crossings inherit (filled by the caller).
+    pub templates: Vec<TemplateCert>,
+}
+
+/// A recognised synchronizer: first stage, last stage, stage count and the
+/// rule it was given.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chain0 {
+    pub first: u32,
+    pub last: u32,
+    pub stages: u32,
+    pub rule: &'static str,
+}
+
+/// Counterexample trace of a formal finding, for the waveform view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Witness {
+    /// Group of the finding it explains.
+    pub group: Fingerprint,
+    /// Frames of the trace; frame 0 is the reset state.
+    pub frames: usize,
+    /// (signal, one `0`/`1` per frame).
+    pub signals: Vec<(String, String)>,
+}
+
+/// Domain of a crossing source.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SrcDom {
+    Clocks(Vec<u32>),
+    AsyncInput(String),
+    Unknown(String),
+    NoDomain,
+}
+
+#[derive(Clone, Debug)]
+struct Source {
+    name: String,
+    dom: SrcDom,
+    static_decl: bool,
+}
+
+/// Bit layout of the phase-1 table: clocks 0..nc, then ASYNC, then NODOM.
+struct Layout {
+    nc: usize,
+}
+impl Layout {
+    fn async_bit(&self) -> usize {
+        self.nc
+    }
+    fn nodom_bit(&self) -> usize {
+        self.nc + 1
+    }
+    fn width(&self) -> usize {
+        self.nc + 2
+    }
+}
+
+fn base_name(s: &str) -> &str {
+    if let Some(stripped) = s.strip_suffix(']')
+        && let Some(i) = stripped.rfind('[')
+        && stripped[i + 1..].bytes().all(|b| b.is_ascii_digit())
+        && i + 1 < stripped.len()
+    {
+        return &s[..i];
+    }
+    s
+}
+
+fn dom_label(d: &Domains, sd: &SrcDom) -> String {
+    match sd {
+        SrcDom::Clocks(v) => v
+            .iter()
+            .map(|&k| d.clocks[k as usize].name.as_str())
+            .collect::<Vec<_>>()
+            .join("+"),
+        SrcDom::AsyncInput(p) => format!("async_input:{p}"),
+        SrcDom::Unknown(c) => format!("unknown:{c}"),
+        SrcDom::NoDomain => "none".into(),
+    }
+}
+
+/// Cone-hash group name: every numeric index normalised, so bus bits and the
+/// same structure replicated by generate loops or instance arrays share a group.
+fn group_name(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'[' {
+            let mut j = i + 1;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1 && j < b.len() && b[j] == b']' {
+                out.push_str("[*]");
+                i = j + 1;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn group_id(src: &str, dst: &str, sdom: &str, ddom: &str, rule: &str) -> (Fingerprint, String) {
+    let (sb, db) = (group_name(src), group_name(dst));
+    let (sb, db) = (sb.as_str(), db.as_str());
+    let mut h = Hasher128::new();
+    for s in [sb, db, sdom, ddom, rule] {
+        h.write_str(s);
+    }
+    (h.finish(), format!("{sb} -> {db}"))
+}
+
+/// Combinational inputs of a cell that belong to a data cone (unselected mux
+/// branches removed by constants).
+fn comb_inputs(sir: &Sir, d: &Domains, c: u32, out: &mut Vec<u32>) {
+    out.clear();
+    let cell = &sir.cells[c as usize];
+    if { cell.kind } == CellKind::Comb(CombOp::Mux2) {
+        let s = sir.net_of(c, Role::Sel);
+        if s != NONE
+            && let Some(v) = d.consts[s as usize]
+        {
+            let ins: Vec<u32> = sir
+                .cell_pins(c)
+                .filter(|&p| sir.pins[p].role() == Role::In)
+                .map(|p| sir.pins[p].net)
+                .collect();
+            if let Some(&n) = ins.get(v as usize) {
+                out.push(n);
+            }
+            return;
+        }
+    }
+    for p in sir.cell_pins(c) {
+        let pin = &sir.pins[p];
+        if matches!(
+            pin.role(),
+            Role::In | Role::Sel | Role::Clk | Role::En | Role::Te
+        ) && pin.net != NONE
+        {
+            out.push(pin.net);
+        }
+    }
+}
+
+fn data_nets(sir: &Sir, c: u32) -> Vec<u32> {
+    let latch = matches!(sir.cells[c as usize].kind, CellKind::Latch { .. });
+    sir.cell_pins(c)
+        .filter(|&p| {
+            let r = sir.pins[p].role();
+            r == Role::D || (!latch && r == Role::En)
+        })
+        .map(|p| sir.pins[p].net)
+        .filter(|&n| n != NONE)
+        .collect()
+}
+
+struct Ctx<'a> {
+    sir: &'a Sir,
+    d: &'a Domains,
+    lay: Layout,
+    /// Phase-1 bitsets per net, `words` u64 per net in one flat array.
+    bits: Vec<u64>,
+    words: usize,
+}
+
+impl Ctx<'_> {
+    fn net_bits(&self, n: u32) -> &[u64] {
+        &self.bits[n as usize * self.words..(n as usize + 1) * self.words]
+    }
+
+    /// Leaf classification of a net driven by a non-combinational element.
+    fn leaf_source(&self, n: u32) -> Option<Source> {
+        let sir = self.sir;
+        let c = sir.driver_cell(n)?;
+        let cell = &sir.cells[c as usize];
+        let static_decl = self.d.static_nets.contains(n as usize);
+        let (name, dom) = match cell.kind {
+            k if k.is_sequential() => {
+                let mut v: Vec<u32> = self.d.seq_clocks[c as usize].iter().map(|e| e.0).collect();
+                v.sort();
+                v.dedup();
+                if v.is_empty() {
+                    return None;
+                }
+                (sir.name_of(cell).to_string(), SrcDom::Clocks(v))
+            }
+            CellKind::InPort => {
+                let pname = sir
+                    .ports
+                    .iter()
+                    .find(|p| p.1 == c)
+                    .map(|p| p.0.clone())
+                    .unwrap_or_else(|| self.sir.name_of(cell).to_string());
+                let dom = match self
+                    .d
+                    .port_domain
+                    .get(&c)
+                    .copied()
+                    .unwrap_or(PortDomain::None)
+                {
+                    PortDomain::Clock(k) => SrcDom::Clocks(vec![k]),
+                    PortDomain::Async => SrcDom::AsyncInput(pname.clone()),
+                    PortDomain::None => SrcDom::NoDomain,
+                    PortDomain::ClockPort => return None,
+                };
+                (pname, dom)
+            }
+            CellKind::Blackbox => (
+                sir.name_of(cell).to_string(),
+                SrcDom::Unknown(self.sir.name_of(cell).to_string()),
+            ),
+            _ => return None,
+        };
+        Some(Source {
+            name,
+            dom,
+            static_decl,
+        })
+    }
+
+    fn phase1(&mut self) {
+        let sir = self.sir;
+        let words = self.lay.width().div_ceil(64);
+        let nn = sir.net_count();
+        self.words = words;
+        self.bits = vec![0u64; words * nn];
+        let mut work = VecDeque::new();
+        let mut queued = vec![false; nn];
+        for n in 0..nn as u32 {
+            if self.d.consts[n as usize].is_some() {
+                continue;
+            }
+            if let Some(s) = self.leaf_source(n) {
+                let b = &mut self.bits[n as usize * words..(n as usize + 1) * words];
+                let mut set = |i: usize| b[i / 64] |= 1 << (i % 64);
+                match &s.dom {
+                    SrcDom::Clocks(v) => v.iter().for_each(|&k| set(k as usize)),
+                    SrcDom::AsyncInput(_) | SrcDom::Unknown(_) => set(self.lay.async_bit()),
+                    SrcDom::NoDomain => set(self.lay.nodom_bit()),
+                }
+                work.push_back(n);
+                queued[n as usize] = true;
+            } else if self.d.static_nets.contains(n as usize)
+                && sir.driver_cell(n).is_some_and(|c| {
+                    matches!(
+                        sir.cells[c as usize].kind,
+                        CellKind::Comb(_) | CellKind::Icg
+                    )
+                })
+            {
+                // a quasi-static combinational net is a source of its own in the
+                // cone walk (CDC-Q01): the filter must let its loads through even
+                // when everything feeding it is in the destination's domain
+                let i = self.lay.async_bit();
+                self.bits[n as usize * words + i / 64] |= 1 << (i % 64);
+                work.push_back(n);
+                queued[n as usize] = true;
+            }
+        }
+        let mut ins = Vec::new();
+        while let Some(n) = work.pop_front() {
+            queued[n as usize] = false;
+            for &lp in sir.loads(n) {
+                let c = sir.pin_cell(lp);
+                if !matches!(
+                    sir.cells[c as usize].kind,
+                    CellKind::Comb(_) | CellKind::Icg
+                ) {
+                    continue;
+                }
+                comb_inputs(sir, self.d, c, &mut ins);
+                if !ins.contains(&n) {
+                    continue;
+                }
+                let out = sir.out_net(c);
+                if out == NONE || self.d.consts[out as usize].is_some() {
+                    continue;
+                }
+                let (si, di) = (n as usize * words, out as usize * words);
+                let mut changed = false;
+                for w in 0..words {
+                    let nv = self.bits[di + w] | self.bits[si + w];
+                    changed |= nv != self.bits[di + w];
+                    self.bits[di + w] = nv;
+                }
+                if changed && !queued[out as usize] {
+                    queued[out as usize] = true;
+                    work.push_back(out);
+                }
+            }
+        }
+    }
+
+    /// Relation summary between a source domain and the destination clocks.
+    /// Returns (asynchronous pair, synchronous pair with different ratio).
+    fn relate(&self, sd: &SrcDom, dest: &[u32]) -> (Option<(String, String)>, bool) {
+        let d = self.d;
+        match sd {
+            // Identical clock sets (e.g. both behind one clock mux) form one domain:
+            // only one clock is active at a time, so the pair never crosses.
+            SrcDom::Clocks(v) if v.as_slice() == dest => (None, false),
+            SrcDom::Clocks(v) => {
+                let mut i2 = false;
+                for &s in v {
+                    for &t in dest {
+                        match d.rel(s, t) {
+                            Rel::Asynchronous => {
+                                return (
+                                    Some((
+                                        d.clocks[s as usize].name.clone(),
+                                        d.clocks[t as usize].name.clone(),
+                                    )),
+                                    false,
+                                );
+                            }
+                            Rel::Synchronous
+                                if d.clocks[s as usize].ratio != d.clocks[t as usize].ratio =>
+                            {
+                                i2 = true
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                (None, i2)
+            }
+            SrcDom::AsyncInput(_) | SrcDom::Unknown(_) => (
+                Some((dom_label(d, sd), d.clocks[dest[0] as usize].name.clone())),
+                false,
+            ),
+            SrcDom::NoDomain => (None, false),
+        }
+    }
+
+    fn filter_pass(&self, dest_clocks: &[u32], nets: &[u32]) -> bool {
+        let d = self.d;
+        let mut mask = vec![0u64; self.lay.width().div_ceil(64)];
+        let mut set = |i: usize| mask[i / 64] |= 1 << (i % 64);
+        set(self.lay.async_bit());
+        set(self.lay.nodom_bit());
+        for k in 0..self.lay.nc as u32 {
+            if dest_clocks.iter().any(|&t| {
+                let r = d.rel(k, t);
+                r == Rel::Asynchronous
+                    || (r == Rel::Synchronous
+                        && d.clocks[k as usize].ratio != d.clocks[t as usize].ratio)
+            }) {
+                set(k as usize);
+            }
+        }
+        nets.iter().any(|&n| {
+            self.net_bits(n)
+                .iter()
+                .zip(mask.iter())
+                .any(|(a, b)| a & b != 0)
+        })
+    }
+}
+
+struct Scratch {
+    epoch: u32,
+    mark: Vec<u32>,
+    done: Vec<bool>,
+    has_x: Vec<bool>,
+    /// Scheme automaton (transition table filled per thread).
+    matcher: Matcher,
+}
+
+/// Destination clock set with effective edges: the key of a destination domain.
+type DomKey = Vec<(u32, bool)>;
+/// One synchronized path for divergence detection: (dest, dest loc, source domain, dest domain).
+type Receiver = (String, Loc, String, String);
+
+#[derive(Default)]
+struct DestOut {
+    findings: Vec<Finding>,
+    crossings: Vec<Crossing>,
+    /// (source, dest-domain key, dest) for divergence detection.
+    reach: Vec<(String, DomKey, Receiver)>,
+    nodom_ports: Vec<String>,
+    bb_cells: Vec<String>,
+    /// First synchronizer stage and the source domains it receives.
+    first_stage: Option<(u32, Vec<String>)>,
+    tail: Option<Tail>,
+    pending: Option<Pending>,
+    /// Element capturing a crossing whose value may be metastable (taint seed).
+    capture: Option<u32>,
+}
+
+impl DestOut {
+    fn is_empty(&self) -> bool {
+        self.findings.is_empty()
+            && self.crossings.is_empty()
+            && self.reach.is_empty()
+            && self.nodom_ports.is_empty()
+            && self.bb_cells.is_empty()
+            && self.first_stage.is_none()
+            && self.tail.is_none()
+            && self.pending.is_none()
+            && self.capture.is_none()
+    }
+}
+
+struct Cone {
+    sources: Vec<Source>,
+    logic: bool,
+    /// Some gate has two or more inputs carrying a crossing value: the ternary
+    /// (Eichelberger) condition for a possible hazard. Without it, a single
+    /// changing source reaches D through one path and toggles it at most once.
+    multi_x: bool,
+}
+
+fn walk_cone(ctx: &Ctx, sc: &mut Scratch, roots: &[u32], dest_clocks: &[u32]) -> Cone {
+    let sir = ctx.sir;
+    sc.epoch = sc.epoch.wrapping_add(1);
+    if sc.epoch == 0 {
+        sc.mark.iter_mut().for_each(|m| *m = 0);
+        sc.epoch = 1;
+    }
+    let ep = sc.epoch;
+    let mut sources: BTreeMap<String, Source> = BTreeMap::new();
+    let mut logic = false;
+    let mut multi_x = false;
+    let mut stack: Vec<(u32, bool)> = roots.iter().map(|&n| (n, false)).collect();
+    let mut ins = Vec::new();
+    while let Some((n, post)) = stack.pop() {
+        let nu = n as usize;
+        if post {
+            let c = sir.driver_cell(n).unwrap();
+            comb_inputs(sir, ctx.d, c, &mut ins);
+            let nx = ins
+                .iter()
+                .filter(|&&i| {
+                    sc.mark[i as usize] == ep && sc.done[i as usize] && sc.has_x[i as usize]
+                })
+                .count();
+            let hx = nx > 0;
+            multi_x |= nx >= 2;
+            sc.has_x[nu] = hx;
+            sc.done[nu] = true;
+            let k = sir.cells[c as usize].kind;
+            if hx && !matches!(k, CellKind::Comb(CombOp::Buf | CombOp::Inv)) {
+                logic = true;
+            }
+            continue;
+        }
+        if sc.mark[nu] == ep {
+            continue;
+        }
+        sc.mark[nu] = ep;
+        sc.done[nu] = false;
+        sc.has_x[nu] = false;
+        if ctx.d.consts[nu].is_some() {
+            sc.done[nu] = true;
+            continue;
+        }
+        let Some(c) = sir.driver_cell(n) else {
+            sc.done[nu] = true;
+            continue;
+        };
+        let is_comb = matches!(
+            sir.cells[c as usize].kind,
+            CellKind::Comb(_) | CellKind::Icg
+        );
+        let is_static_net = ctx.d.static_nets.contains(nu);
+        if is_comb && !is_static_net {
+            stack.push((n, true));
+            comb_inputs(sir, ctx.d, c, &mut ins);
+            for &i in ins.iter().rev() {
+                if sc.mark[i as usize] != ep {
+                    stack.push((i, false));
+                }
+            }
+            continue;
+        }
+        sc.done[nu] = true;
+        let src = if is_comb {
+            // static declared on a combinational net: treat the net as the source
+            Some(Source {
+                name: sir.net_name(n).to_string(),
+                dom: SrcDom::Unknown(sir.net_name(n).to_string()),
+                static_decl: true,
+            })
+        } else {
+            ctx.leaf_source(n)
+        };
+        if let Some(s) = src {
+            let crossing = match &s.dom {
+                SrcDom::NoDomain => true,
+                sd => {
+                    let (a, i2) = ctx.relate(sd, dest_clocks);
+                    a.is_some() || i2
+                }
+            };
+            if crossing {
+                sc.has_x[nu] = !s.static_decl && ctx.relate(&s.dom, dest_clocks).0.is_some();
+                sources.entry(s.name.clone()).or_insert(s);
+            }
+        }
+    }
+    Cone {
+        sources: sources.into_values().collect(),
+        logic,
+        multi_x,
+    }
+}
+
+struct Chain {
+    stages: u32,
+    s03: bool,
+    s04: bool,
+    enable_mid: bool,
+    scheme: &'static str,
+    /// Last stage of the chain (its output is the synchronized signal).
+    last: u32,
+}
+
+fn enable_active(sir: &Sir, d: &Domains, c: u32) -> bool {
+    let en = sir.net_of(c, Role::En);
+    en != NONE && d.consts[en as usize] != Some(true)
+}
+
+/// Control net of a data-hold capture: an active enable pin, or the select of a
+/// recirculation mux (`D = S ? x : Q` or `D = S ? Q : x`) in front of D.
+/// The hand-written recognizer the scheme rules replaced; kept as the oracle
+/// of `scheme_oracle_check`.
+fn hold_control(sir: &Sir, d: &Domains, c: u32) -> Option<u32> {
+    if !matches!(sir.cells[c as usize].kind, CellKind::Flop { .. }) {
+        return None;
+    }
+    if enable_active(sir, d, c) {
+        return Some(sir.net_of(c, Role::En));
+    }
+    let q = sir.net_of(c, Role::Q);
+    let dn = sir.net_of(c, Role::D);
+    if q == NONE || dn == NONE {
+        return None;
+    }
+    let m = sir.driver_cell(through_bufs(sir, dn))?;
+    if { sir.cells[m as usize].kind } != CellKind::Comb(CombOp::Mux2) {
+        return None;
+    }
+    let s = sir.net_of(m, Role::Sel);
+    let recirc = sir
+        .cell_pins(m)
+        .filter(|&p| sir.pins[p].role() == Role::In)
+        .any(|p| through_bufs(sir, sir.pins[p].net) == q);
+    (recirc && s != NONE && d.consts[s as usize].is_none()).then_some(s)
+}
+
+/// Terminal loads of `n` following buffers (and inverters, which are counted).
+fn fanout_terminals(sir: &Sir, n: u32) -> (Vec<u32>, bool) {
+    let mut out = Vec::new();
+    let mut inv = false;
+    let mut stack = vec![n];
+    let mut seen = BTreeSet::new();
+    while let Some(m) = stack.pop() {
+        if !seen.insert(m) {
+            continue;
+        }
+        for &lp in sir.loads(m) {
+            let c = sir.pin_cell(lp);
+            match sir.cells[c as usize].kind {
+                CellKind::Comb(CombOp::Buf) => stack.push(sir.out_net(c)),
+                CellKind::Comb(CombOp::Inv) => {
+                    inv = true;
+                    stack.push(sir.out_net(c));
+                }
+                _ => out.push(lp),
+            }
+        }
+    }
+    out.sort();
+    (out, inv)
+}
+
+fn walk_chain(sir: &Sir, d: &Domains, first: u32, min: u32) -> Chain {
+    let clocks = &d.seq_clocks[first as usize];
+    let mut chain = Chain {
+        stages: 1,
+        s03: false,
+        s04: false,
+        enable_mid: false,
+        scheme: "nff",
+        last: first,
+    };
+    let mut cur = first;
+    let mut visited = BTreeSet::from([first]);
+    while chain.stages < min.max(2) + 6 {
+        let q = sir.net_of(cur, Role::Q);
+        if q == NONE {
+            break;
+        }
+        let (terms, inv) = fanout_terminals(sir, q);
+        let next: Vec<u32> = terms
+            .iter()
+            .filter(|&&lp| {
+                let p = &sir.pins[lp as usize];
+                p.role() == Role::D
+                    && matches!(
+                        sir.cells[sir.pin_cell(lp) as usize].kind,
+                        CellKind::Flop { .. }
+                    )
+                    && &d.seq_clocks[sir.pin_cell(lp) as usize] == clocks
+                    && !visited.contains(&sir.pin_cell(lp))
+            })
+            .map(|&lp| sir.pin_cell(lp))
+            .collect();
+        if next.len() != 1 {
+            break;
+        }
+        let in_window = chain.stages < min;
+        if !in_window && (terms.len() != 1 || inv) {
+            break;
+        }
+        if in_window {
+            if terms.len() > 1 {
+                chain.s03 = true;
+            }
+            if inv {
+                chain.s04 = true;
+            }
+        }
+        if enable_active(sir, d, cur) && cur != first {
+            chain.enable_mid = true;
+        }
+        cur = next[0];
+        visited.insert(cur);
+        chain.stages += 1;
+    }
+    chain.last = cur;
+    chain
+}
+
+/// Everything needed to report one destination once its rule is known.
+struct Emit {
+    cell: u32,
+    dest: String,
+    loc: Loc,
+    objs: Vec<String>,
+    srcs: Vec<String>,
+    first_name: String,
+    sdom: String,
+    ddom: String,
+    /// (source, source clock, dest clock)
+    crossing: Vec<(String, String, String)>,
+    ndomains: usize,
+    min: u32,
+    /// Why the logic in front of the first stage cannot glitch, if it has logic.
+    glitch_free_logic: Option<&'static str>,
+    /// Glitch freedom rests on a checked SAT proof (verdict `SAFE_COMB`).
+    comb_proven: bool,
+    /// Stable values under which the SAT check found a static hazard.
+    hazard: Option<String>,
+    /// Scheme rule that classified the first stage.
+    rule_idx: usize,
+}
+
+/// Conflict budget of the combinational glitch check.
+const COMB_BUDGET: u64 = 20_000;
+
+fn emit(
+    e: &Emit,
+    emitted: &[&'static str],
+    scheme: Option<&'static str>,
+    stages: u32,
+    note: &str,
+    out: &mut DestOut,
+) {
+    let has_sync = emitted.iter().any(|r| {
+        matches!(
+            *r,
+            "CDC-S01" | "CDC-S02" | "CDC-S03" | "CDC-S04" | "CDC-S05" | "CDC-G01" | "CDC-M01"
+        )
+    });
+    let safe = |r: &str| matches!(r, "CDC-S01" | "CDC-S05");
+    let verdict = if emitted.iter().any(|r| !safe(r)) {
+        "VIOLATION"
+    } else if e.comb_proven {
+        "SAFE_COMB"
+    } else {
+        "SAFE_STRUCT"
+    };
+    let main_rule = emitted
+        .iter()
+        .copied()
+        .find(|r| !safe(r))
+        .or_else(|| emitted.first().copied())
+        .unwrap_or("CDC-U01");
+    let (gid, _) = group_id(&e.first_name, &e.dest, &e.sdom, &e.ddom, main_rule);
+    let dest = &e.dest;
+    for r in emitted {
+        let (g, _) = group_id(&e.first_name, dest, &e.sdom, &e.ddom, r);
+        let msg = match *r {
+            "CDC-S01" => format!(
+                "{} synchronizer ({} stages) recognised at '{}'{}",
+                scheme.unwrap_or("nff"),
+                stages,
+                dest,
+                match e.glitch_free_logic {
+                    Some(why) => format!("; gating logic is glitch-free ({why})"),
+                    None => String::new(),
+                }
+            ),
+            "CDC-S02" => format!(
+                "synchronizer at '{}' has {} stage(s); {} required",
+                dest, stages, e.min
+            ),
+            "CDC-S03" => format!("intermediate stage of synchronizer at '{dest}' has extra fanout"),
+            "CDC-S04" => format!("logic/inverter between synchronizer stages at '{dest}'"),
+            "CDC-S05" => format!(
+                "data-hold (MCP/handshake) capture at '{dest}' qualified by synchronized control '{note}'"
+            ),
+            "CDC-U01" => format!(
+                "crossing into '{}' from {} has no synchronizer",
+                dest,
+                e.srcs.join(", ")
+            ),
+            "CDC-U02" if note.is_empty() => {
+                format!("crossing into latch '{dest}' is not a recognised synchronizer")
+            }
+            "CDC-U02" => format!(
+                "data-hold capture at '{dest}': control '{note}' is not driven by a synchronized signal"
+            ),
+            "CDC-G01" => match &e.hazard {
+                Some(w) => format!(
+                    "combinational logic before first synchronizer stage '{dest}' (glitch risk: static hazard when {w}, SAT)"
+                ),
+                None => format!(
+                    "combinational logic before first synchronizer stage '{dest}' (glitch risk)"
+                ),
+            },
+            "CDC-M01" => format!(
+                "sources from {} domains converge into '{}'",
+                e.ndomains, dest
+            ),
+            _ => String::new(),
+        };
+        let diag = if safe(r) {
+            Diag::info(r, e.loc, msg)
+        } else {
+            Diag::error(r, e.loc, msg)
+        };
+        out.findings.push(Finding {
+            diag: diag.with_objects(e.objs.clone()),
+            group: Some(g),
+            waiver: None,
+        });
+    }
+    if !e.crossing.is_empty() && !emitted.contains(&"CDC-S05") {
+        out.capture = Some(e.cell);
+    }
+    for (s, sclk, dclk) in &e.crossing {
+        out.crossings.push(Crossing {
+            source: s.clone(),
+            dest: dest.clone(),
+            source_clock: sclk.clone(),
+            dest_clock: dclk.clone(),
+            verdict,
+            scheme: if has_sync { scheme } else { None },
+            stages: if has_sync { stages } else { 0 },
+            rule: main_rule,
+            group: gid,
+            template: match (verdict, scheme) {
+                ("VIOLATION", _) | (_, None) => None,
+                (_, Some("lib_sync")) => Some(Template::LibSync),
+                (_, Some("mcp")) => Some(Template::Rule(e.rule_idx as u16)),
+                (_, Some(_)) => Some(Template::Nff(stages)),
+            },
+        });
+    }
+}
+
+fn analyze_dest(ctx: &Ctx, sc: &mut Scratch, c: u32) -> DestOut {
+    let sir = ctx.sir;
+    let d = ctx.d;
+    let mut out = DestOut::default();
+    let dest_clocks: Vec<u32> = {
+        let mut v: Vec<u32> = d.seq_clocks[c as usize].iter().map(|e| e.0).collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    if dest_clocks.is_empty() {
+        return out;
+    }
+    let roots = data_nets(sir, c);
+    if roots.is_empty() || !ctx.filter_pass(&dest_clocks, &roots) {
+        return out;
+    }
+    let cone = walk_cone(ctx, sc, &roots, &dest_clocks);
+    if cone.sources.is_empty() {
+        return out;
+    }
+    let cell = &sir.cells[c as usize];
+    let dest = sir.name_of(cell).to_string();
+    let ddom = dest_clocks
+        .iter()
+        .map(|&k| d.clocks[k as usize].name.as_str())
+        .collect::<Vec<_>>()
+        .join("+");
+    let min = dest_clocks
+        .iter()
+        .map(|&k| d.min_stages[k as usize])
+        .max()
+        .unwrap_or(2);
+
+    let mut crossing_srcs: Vec<(&Source, String, String)> = Vec::new();
+    for s in &cone.sources {
+        if s.dom == SrcDom::NoDomain {
+            out.nodom_ports.push(s.name.clone());
+            continue;
+        }
+        if let SrcDom::Unknown(b) = &s.dom
+            && !s.static_decl
+        {
+            out.bb_cells.push(b.clone());
+        }
+        let (a, i2) = ctx.relate(&s.dom, &dest_clocks);
+        match a {
+            Some((sclk, dclk)) => {
+                if s.static_decl {
+                    let (gid, _) =
+                        group_id(&s.name, &dest, &dom_label(d, &s.dom), &ddom, "CDC-Q01");
+                    out.findings.push(Finding {
+                        diag: Diag::info(
+                            "CDC-Q01",
+                            cell.loc(),
+                            format!(
+                                "crossing from quasi-static '{}' to '{}' (user assumption)",
+                                s.name, dest
+                            ),
+                        )
+                        .with_objects(vec![s.name.clone(), dest.clone()]),
+                        group: Some(gid),
+                        waiver: None,
+                    });
+                    out.crossings.push(Crossing {
+                        source: s.name.clone(),
+                        dest: dest.clone(),
+                        source_clock: sclk,
+                        dest_clock: dclk,
+                        verdict: "ASSUMED",
+                        scheme: None,
+                        stages: 0,
+                        rule: "CDC-Q01",
+                        group: gid,
+                        template: None,
+                    });
+                } else {
+                    crossing_srcs.push((s, sclk, dclk));
+                }
+            }
+            None if i2 => {
+                out.findings.push(Finding {
+                    diag: Diag::info(
+                        "CLK-I02",
+                        cell.loc(),
+                        format!(
+                            "data path between synchronous clocks of different ratio: '{}' -> '{}'",
+                            s.name, dest
+                        ),
+                    )
+                    .with_objects(vec![s.name.clone(), dest.clone()]),
+                    group: None,
+                    waiver: None,
+                });
+            }
+            None => {}
+        }
+    }
+    if crossing_srcs.is_empty() {
+        return out;
+    }
+
+    let domains: BTreeSet<&SrcDom> = crossing_srcs.iter().map(|(s, _, _)| &s.dom).collect();
+    let m01 = domains.len() >= 2;
+    // ternary glitch check: one changing source on a single path cannot glitch
+    let mut glitch = cone.logic && !(crossing_srcs.len() == 1 && !cone.multi_x);
+    let mut glitch_why = "single path, ternary check";
+    let mut comb_proven = false;
+    let mut hazard = None;
+    if glitch && crossing_srcs.len() == 1 {
+        // reconvergent paths of one source: decide static hazards exactly (SAT)
+        let src = &crossing_srcs[0].0.name;
+        let is_x = |n: u32| {
+            ctx.leaf_source(n)
+                .is_some_and(|s| !s.static_decl && &s.name == src)
+        };
+        match q3acdc_mc::glitch_check(sir, d, &roots, &is_x, COMB_BUDGET) {
+            q3acdc_mc::CombVerdict::GlitchFree => {
+                glitch = false;
+                comb_proven = true;
+                glitch_why = "no static hazard for any stable input: SAT, DRAT proof checked";
+            }
+            q3acdc_mc::CombVerdict::Hazard(w) => {
+                let mut v: Vec<String> = w
+                    .iter()
+                    .map(|&(n, b)| format!("{}={}", sir.net_name(n), b as u8))
+                    .collect();
+                v.sort();
+                hazard = Some(v.join(", "));
+            }
+            q3acdc_mc::CombVerdict::Unknown(_) => {}
+        }
+    }
+
+    let mut srcs: Vec<String> = crossing_srcs
+        .iter()
+        .map(|(s, _, _)| s.name.clone())
+        .collect();
+    srcs.sort();
+    let mut objs = srcs.clone();
+    objs.push(dest.clone());
+    let first = crossing_srcs[0].0;
+    let sdom = dom_label(d, &first.dom);
+    let e = Emit {
+        cell: c,
+        dest: dest.clone(),
+        loc: cell.loc(),
+        objs,
+        srcs,
+        first_name: first.name.clone(),
+        sdom: sdom.clone(),
+        ddom: ddom.clone(),
+        crossing: crossing_srcs
+            .iter()
+            .map(|(s, a, b)| (s.name.clone(), a.clone(), b.clone()))
+            .collect(),
+        ndomains: domains.len(),
+        min,
+        glitch_free_logic: (cone.logic && !glitch).then_some(glitch_why),
+        comb_proven,
+        hazard,
+        rule_idx: usize::MAX,
+    };
+    let sdoms: Vec<String> = domains.iter().map(|sd| dom_label(d, sd)).collect();
+
+    // the scheme rules decide what the first stage is
+    let (sch, rule_idx, binds) = sc.matcher.classify_rule(&scheme::tree_of(sir, d, c));
+    let mut e = e;
+    e.rule_idx = rule_idx;
+
+    // data-hold captures are decided after all destinations are known
+    if sch == Scheme::Hold {
+        let ctl = binds
+            .iter()
+            .find(|b| b.0 == "ctl")
+            .map(|b| b.1)
+            .expect("a hold rule binds @ctl");
+        out.pending = Some(Pending { e, ctl, sdoms, m01 });
+        return out;
+    }
+
+    let (rule, scheme, stages, last): (&'static str, Option<&'static str>, u32, Option<u32>) =
+        match sch {
+            Scheme::Latch => ("CDC-U02", None, 0, None),
+            Scheme::LibSync => {
+                let CellKind::Sync { stages } = cell.kind else {
+                    unreachable!("lib_sync matches SYNC cells only")
+                };
+                (
+                    if u32::from(stages) >= min {
+                        "CDC-S01"
+                    } else {
+                        "CDC-S02"
+                    },
+                    Some("lib_sync"),
+                    u32::from(stages),
+                    Some(c),
+                )
+            }
+            Scheme::Nff => {
+                let ch = walk_chain(sir, d, c, min);
+                let r = if ch.stages < 2 {
+                    "CDC-U01"
+                } else if ch.enable_mid {
+                    "CDC-U02"
+                } else if ch.s04 {
+                    "CDC-S04"
+                } else if ch.s03 {
+                    "CDC-S03"
+                } else if ch.stages < min {
+                    "CDC-S02"
+                } else {
+                    "CDC-S01"
+                };
+                (r, Some(ch.scheme), ch.stages, Some(ch.last))
+            }
+            Scheme::None | Scheme::Hold => ("CDC-U01", None, 0, None),
+        };
+    let has_sync = matches!(rule, "CDC-S01" | "CDC-S02" | "CDC-S03" | "CDC-S04");
+    if has_sync {
+        for (s, _, _) in &crossing_srcs {
+            out.reach.push((
+                s.name.clone(),
+                d.seq_clocks[c as usize].clone(),
+                (dest.clone(), cell.loc(), dom_label(d, &s.dom), ddom.clone()),
+            ));
+        }
+        out.first_stage = Some((c, sdoms.clone()));
+        if let Some(l) = last {
+            out.tail = Some(Tail {
+                cell: l,
+                first: c,
+                stages,
+                rule,
+                sdom: sdom.clone(),
+                src: first.name.clone(),
+                dest: dest.clone(),
+                clean: rule == "CDC-S01" && !glitch && !m01 && crossing_srcs.len() == 1,
+                src_cell: sir.cell_by_name(&first.name),
+            });
+        }
+    }
+    let mut emitted: Vec<&'static str> = Vec::new();
+    let clean = !glitch && !m01 && crossing_srcs.len() == 1;
+    if !(rule == "CDC-S01" && !clean) {
+        emitted.push(rule);
+    }
+    if has_sync && glitch {
+        emitted.push("CDC-G01");
+    }
+    if has_sync && m01 {
+        emitted.push("CDC-M01");
+    }
+    emit(&e, &emitted, scheme, stages, "", &mut out);
+    out
+}
+
+/// A data-hold capture waiting for the synchronizer map.
+struct Pending {
+    e: Emit,
+    ctl: u32,
+    sdoms: Vec<String>,
+    m01: bool,
+}
+
+/// One synchronized bit of a candidate bus: (index, source cell, source, dest).
+type BusBit = (i64, u32, String, String);
+
+/// Last stage of a recognised synchronizer chain.
+#[derive(Clone)]
+struct Tail {
+    cell: u32,
+    first: u32,
+    stages: u32,
+    rule: &'static str,
+    sdom: String,
+    src: String,
+    dest: String,
+    clean: bool,
+    src_cell: Option<u32>,
+}
+
+/// Is `ctl` (a destination-domain control) qualified by a synchronized signal
+/// from one of `sdoms`? Returns the synchronized flop that qualifies it.
+fn mcp_control(
+    sir: &Sir,
+    d: &Domains,
+    ctl: u32,
+    dest_key: &DomKey,
+    sync_first: &BTreeMap<u32, Vec<String>>,
+    sdoms: &[String],
+) -> Option<String> {
+    let mut stack = vec![ctl];
+    let mut seen = BTreeSet::new();
+    let mut found: Option<String> = None;
+    let mut ins = Vec::new();
+    while let Some(n) = stack.pop() {
+        if !seen.insert(n) || d.consts[n as usize].is_some() || d.static_nets.contains(n as usize) {
+            continue;
+        }
+        let c = sir.driver_cell(n)?;
+        let k = sir.cells[c as usize].kind;
+        if matches!(k, CellKind::Comb(_)) {
+            comb_inputs(sir, d, c, &mut ins);
+            stack.extend(ins.iter().copied());
+            continue;
+        }
+        if !k.is_sequential() || &d.seq_clocks[c as usize] != dest_key {
+            return None;
+        }
+        if sync_first.contains_key(&c) {
+            // first stage used directly: metastable control
+            continue;
+        }
+        // walk back along same-domain flops to a first stage fed from a source domain
+        let mut cur = c;
+        for _ in 0..6 {
+            let dn = sir.net_of(cur, Role::D);
+            if dn == NONE {
+                break;
+            }
+            let mut m = dn;
+            for _ in 0..64 {
+                match sir.driver_cell(m) {
+                    Some(b)
+                        if matches!(
+                            sir.cells[b as usize].kind,
+                            CellKind::Comb(CombOp::Buf | CombOp::Inv)
+                        ) =>
+                    {
+                        m = sir.net_of(b, Role::In)
+                    }
+                    _ => break,
+                }
+            }
+            let Some(p) = sir.driver_cell(m) else { break };
+            if !{ sir.cells[p as usize].kind }.is_sequential()
+                || &d.seq_clocks[p as usize] != dest_key
+            {
+                break;
+            }
+            if let Some(doms) = sync_first.get(&p)
+                && doms.iter().any(|x| sdoms.contains(x))
+            {
+                found.get_or_insert_with(|| sir.name_of(&sir.cells[c as usize]).to_string());
+                break;
+            }
+            cur = p;
+        }
+    }
+    found
+}
+
+/// Is a bus of synchronized source bits gray-coded by construction? Each bit's
+/// register input must be `X[i] ^ X[i+1]` (the MSB `X[msb]`) for one vector X.
+fn gray_coded(sir: &Sir, bits: &[(i64, u32)]) -> bool {
+    if bits.len() < 2 {
+        return false;
+    }
+    let msb = bits.iter().map(|b| b.0).max().unwrap();
+    let lsb = bits.iter().map(|b| b.0).min().unwrap();
+    if (msb - lsb + 1) as usize != bits.len() {
+        return false;
+    }
+    let idx = |n: u32| -> Option<(String, i64)> {
+        let name = sir.net_name(n);
+        let b = base_name(name);
+        if b.len() == name.len() {
+            return None;
+        }
+        name[b.len() + 1..name.len() - 1]
+            .parse()
+            .ok()
+            .map(|i| (b.to_string(), i))
+    };
+    let mut vec_name: Option<String> = None;
+    let mut off: Option<i64> = None;
+    for &(i, cell) in bits {
+        let dn = sir.net_of(cell, Role::D);
+        if dn == NONE {
+            return false;
+        }
+        // nearest indexed name through buffers (assignments lower to buffers)
+        let named_idx = |mut n: u32| -> Option<(String, i64)> {
+            for _ in 0..64 {
+                if let Some(x) = idx(n) {
+                    return Some(x);
+                }
+                match sir.driver_cell(n) {
+                    Some(b) if { sir.cells[b as usize].kind } == CellKind::Comb(CombOp::Buf) => {
+                        n = sir.net_of(b, Role::In)
+                    }
+                    _ => return None,
+                }
+            }
+            None
+        };
+        let want = if i == msb { 1 } else { 2 };
+        let mut dn = dn;
+        let ins: Vec<u32> = if want == 1 {
+            vec![dn]
+        } else {
+            loop {
+                match sir.driver_cell(dn) {
+                    Some(x) if { sir.cells[x as usize].kind } == CellKind::Comb(CombOp::Xor) => {
+                        break sir
+                            .cell_pins(x)
+                            .filter(|&p| sir.pins[p].role() == Role::In)
+                            .map(|p| sir.pins[p].net)
+                            .collect();
+                    }
+                    Some(x)
+                        if { sir.cells[x as usize].kind } == CellKind::Comb(CombOp::Buf)
+                            && idx(dn).is_none() =>
+                    {
+                        dn = sir.net_of(x, Role::In)
+                    }
+                    _ => break vec![dn],
+                }
+            }
+        };
+        let mut named: Vec<(String, i64)> = match ins
+            .iter()
+            .map(|&n| named_idx(n))
+            .collect::<Option<Vec<_>>>()
+        {
+            Some(v) => v,
+            None => return false,
+        };
+        named.sort_by_key(|x| x.1);
+        if named.len() != want
+            || named
+                .iter()
+                .any(|x| Some(&x.0) != vec_name.as_ref() && vec_name.is_some())
+        {
+            return false;
+        }
+        vec_name.get_or_insert_with(|| named[0].0.clone());
+        let o = named[0].1 - i;
+        if *off.get_or_insert(o) != o || (want == 2 && named[1].1 != named[0].1 + 1) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn analyze(sir: &Sir, d: &Domains, threads: usize) -> CdcResult {
+    let mut ctx = Ctx {
+        sir,
+        d,
+        lay: Layout { nc: d.clocks.len() },
+        bits: Vec::new(),
+        words: 0,
+    };
+    ctx.phase1();
+    let dests: Vec<u32> = sir.sequential_cells().collect();
+    let nn = sir.net_count();
+    let ctx = &ctx;
+    let outs = par_map_with(
+        &dests,
+        threads,
+        || Scratch {
+            matcher: Matcher::new(scheme::builtin()),
+            epoch: 0,
+            mark: vec![0; nn],
+            done: vec![false; nn],
+            has_x: vec![false; nn],
+        },
+        // most destinations yield nothing: keep only a pointer for the rest
+        |sc, &c| {
+            let o = analyze_dest(ctx, sc, c);
+            (!o.is_empty()).then(|| Box::new(o))
+        },
+    );
+
+    let mut res = CdcResult::default();
+    let mut reach: BTreeMap<(String, DomKey), Vec<Receiver>> = BTreeMap::new();
+    let mut nodom: BTreeSet<String> = BTreeSet::new();
+    let mut bbs: BTreeSet<String> = BTreeSet::new();
+    let mut sync_first: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    let mut tails: Vec<Tail> = Vec::new();
+    let mut pending: Vec<Pending> = Vec::new();
+    let mut captures: Vec<u32> = Vec::new();
+    for o in outs.into_iter().flatten() {
+        let o = *o;
+        captures.extend(o.capture);
+        res.findings.extend(o.findings);
+        res.crossings.extend(o.crossings);
+        for (s, k, r) in o.reach {
+            reach.entry((s, k)).or_default().push(r);
+        }
+        nodom.extend(o.nodom_ports);
+        bbs.extend(o.bb_cells);
+        if let Some((c, v)) = o.first_stage {
+            sync_first.insert(c, v);
+        }
+        tails.extend(o.tail);
+        pending.extend(o.pending);
+    }
+
+    // data-hold (MCP / handshake) captures
+    for p in pending {
+        let mut out = DestOut::default();
+        let key = &d.seq_clocks[p.e.cell as usize];
+        let ctl_name = sir.net_name(p.ctl).to_string();
+        match mcp_control(sir, d, p.ctl, key, &sync_first, &p.sdoms) {
+            Some(q) => {
+                let mut em = vec!["CDC-S05"];
+                if p.m01 {
+                    em.push("CDC-M01");
+                }
+                emit(&p.e, &em, Some("mcp"), 0, &q, &mut out);
+            }
+            None => emit(&p.e, &["CDC-U02"], None, 0, &ctl_name, &mut out),
+        }
+        res.findings.extend(out.findings);
+        res.crossings.extend(out.crossings);
+        captures.extend(out.capture);
+    }
+    captures.sort();
+    captures.dedup();
+    // τ and σ are independent passes: run them side by side when allowed
+    let mut tail_ids: Vec<u32> = tails.iter().map(|t| t.cell).collect();
+    tail_ids.sort();
+    tail_ids.dedup();
+    let (tau, reached) = if threads > 1 {
+        std::thread::scope(|s| {
+            let h = s.spawn(|| taint::reach_sets(sir, d, &tail_ids));
+            let t = taint::propagate(sir, d, &captures);
+            (t, h.join().expect("reach_sets thread"))
+        })
+    } else {
+        (
+            taint::propagate(sir, d, &captures),
+            taint::reach_sets(sir, d, &tail_ids),
+        )
+    };
+    res.taint = tau;
+    res.chains = tails
+        .iter()
+        .map(|t| Chain0 {
+            first: t.first,
+            last: t.cell,
+            stages: t.stages,
+            rule: t.rule,
+        })
+        .collect();
+    res.chains.sort_by_key(|c| c.first);
+
+    // gray-coded buses: clean NFF crossings grouped by (source vector, dest vector, domains)
+    let mut buses: BTreeMap<(String, String, String), Vec<BusBit>> = BTreeMap::new();
+    for t in tails.iter().filter(|t| t.clean) {
+        let Some(sc) = t.src_cell else { continue };
+        let sb = base_name(&t.src);
+        if sb.len() == t.src.len() {
+            continue;
+        }
+        let Ok(i) = t.src[sb.len() + 1..t.src.len() - 1].parse::<i64>() else {
+            continue;
+        };
+        buses
+            .entry((
+                sb.to_string(),
+                base_name(&t.dest).to_string(),
+                t.sdom.clone(),
+            ))
+            .or_default()
+            .push((i, sc, t.src.clone(), t.dest.clone()));
+    }
+    let mut gray_tail: BTreeMap<u32, String> = BTreeMap::new();
+    for ((sb, db, sdom), mut v) in buses {
+        v.sort_by_key(|x| x.0);
+        let bits: Vec<(i64, u32)> = v.iter().map(|x| (x.0, x.1)).collect();
+        if bits.len() < 2 {
+            continue;
+        }
+        let gray = gray_coded(sir, &bits);
+        let dloc = sir
+            .cell_by_name(&v[0].3)
+            .map(|c| sir.cells[c as usize].loc())
+            .unwrap_or_else(Loc::none);
+        res.buses.push(Bus {
+            source: sb.clone(),
+            dest: db.clone(),
+            sdom: sdom.clone(),
+            src_cells: bits.iter().map(|b| b.1).collect(),
+            loc: dloc,
+            gray_structural: gray,
+        });
+        if !gray {
+            continue;
+        }
+        let gkey = format!("{sb} -> {db}");
+        for x in &v {
+            if let Some(t) = tails.iter().find(|t| t.src == x.2 && t.dest == x.3) {
+                gray_tail.insert(t.cell, gkey.clone());
+            }
+        }
+        let (g, _) = group_id(&sb, &db, &sdom, "", "CDC-S06");
+        let loc = sir
+            .cell_by_name(&v[0].3)
+            .map(|c| sir.cells[c as usize].loc())
+            .unwrap_or_else(Loc::none);
+        res.findings.push(Finding {
+            diag: Diag::info("CDC-S06", loc, format!("{}-bit bus '{sb}' is gray-coded at the source and synchronized bit-by-bit into '{db}'", v.len())).with_objects(vec![sb.clone(), db.clone()]),
+            group: Some(g),
+            waiver: None,
+        });
+    }
+
+    // reconvergence of separately synchronized signals: σ of the taint
+    // (synchronizer outputs reaching a data input through logic)
+    let tail_cells: BTreeMap<u32, &Tail> = tails.iter().map(|t| (t.cell, t)).collect();
+    for (c, ts) in reached {
+        if ts.len() < 2 || tail_cells.contains_key(&c) || sync_first.contains_key(&c) {
+            continue;
+        }
+        let gk: BTreeSet<Option<&String>> = ts.iter().map(|t| gray_tail.get(t)).collect();
+        if gk.len() == 1 && gk.iter().next().unwrap().is_some() {
+            continue; // bits of one gray-coded bus
+        }
+        let mut objs: Vec<String> = ts
+            .iter()
+            .map(|&t| sir.name_of(&sir.cells[t as usize]).to_string())
+            .collect();
+        objs.sort();
+        let dest = sir.name_of(&sir.cells[c as usize]).to_string();
+        let (g, _) = group_id(
+            &objs[0],
+            &dest,
+            &tail_cells[ts.iter().next().unwrap()].sdom,
+            "",
+            "CDC-R01",
+        );
+        let msg = format!(
+            "{} separately synchronized signals ({}) reconverge at '{}'",
+            objs.len(),
+            objs.join(", "),
+            dest
+        );
+        objs.push(dest);
+        res.findings.push(Finding {
+            diag: Diag::warning("CDC-R01", sir.cells[c as usize].loc(), msg).with_objects(objs),
+            group: Some(g),
+            waiver: None,
+        });
+    }
+
+    for ((src, _), mut v) in reach {
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v.dedup_by(|a, b| a.0 == b.0);
+        if v.len() >= 2 {
+            let (g, _) = group_id(&src, &v[0].0, &v[0].2, &v[0].3, "CDC-D01");
+            let mut objs = vec![src.clone()];
+            objs.extend(v.iter().map(|e| e.0.clone()));
+            res.findings.push(Finding {
+                diag: Diag::warning("CDC-D01", v[0].1, format!("source '{}' is synchronized by {} receivers in the same destination domain", src, v.len())).with_objects(objs),
+                group: Some(g),
+                waiver: None,
+            });
+        }
+    }
+    for p in nodom {
+        res.findings.push(Finding {
+            diag: Diag::warning(
+                "INP-W01",
+                Loc::none(),
+                format!("input port '{p}' has no domain and feeds a data cone"),
+            )
+            .with_objects(vec![p]),
+            group: None,
+            waiver: None,
+        });
+    }
+    for b in bbs {
+        let loc = sir
+            .cell_by_name(&b)
+            .map(|c| sir.cells[c as usize].loc())
+            .unwrap_or_else(Loc::none);
+        res.findings.push(Finding {
+            diag: Diag::warning(
+                "NET-W04",
+                loc,
+                format!("blackbox '{b}' output feeds a data cone (domain unknown)"),
+            )
+            .with_objects(vec![b]),
+            group: None,
+            waiver: None,
+        });
+    }
+
+    // groups
+    let mut groups: BTreeMap<Fingerprint, Group> = BTreeMap::new();
+    for x in &res.crossings {
+        // the key and rule come from the group's first crossing
+        groups
+            .entry(x.group)
+            .or_insert_with(|| Group {
+                id: x.group,
+                key: format!("{} -> {}", group_name(&x.source), group_name(&x.dest)),
+                bits: 0,
+                rule: x.rule,
+            })
+            .bits += 1;
+    }
+    let mut gv: Vec<Group> = groups.into_values().collect();
+    gv.sort_by(|a, b| {
+        a.key
+            .cmp(&b.key)
+            .then(a.rule.cmp(b.rule))
+            // fixed-width hex of (u64, u64) orders as the pair itself
+            .then(a.id.cmp(&b.id))
+    });
+    res.groups = gv;
+    res.crossings
+        .sort_by(|a, b| a.dest.cmp(&b.dest).then(a.source.cmp(&b.source)));
+    res
+}
+
+/// Differential check of the scheme rules against the hand-written
+/// recognizer they replaced: for every sequential cell, the scheme and the
+/// hold control must agree. Returns the number of cells compared.
+pub fn scheme_oracle_check(sir: &Sir, d: &Domains) -> Result<usize, String> {
+    let mut m = Matcher::new(scheme::builtin());
+    let mut n = 0;
+    for c in sir.sequential_cells() {
+        let legacy = match hold_control(sir, d, c) {
+            Some(ctl) => (Scheme::Hold, Some(ctl)),
+            None => match sir.cells[c as usize].kind {
+                CellKind::Latch { .. } => (Scheme::Latch, None),
+                CellKind::Sync { .. } => (Scheme::LibSync, None),
+                CellKind::Flop { .. } => (Scheme::Nff, None),
+                _ => (Scheme::None, None),
+            },
+        };
+        let (sch, binds) = m.classify(&scheme::tree_of(sir, d, c));
+        let ctl = binds.iter().find(|b| b.0 == "ctl").map(|b| b.1);
+        if (sch, ctl) != legacy {
+            return Err(format!(
+                "cell '{}': rules say {sch:?} {ctl:?}, recognizer says {:?} {:?}",
+                sir.cell_name(c),
+                legacy.0,
+                legacy.1
+            ));
+        }
+        n += 1;
+    }
+    Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn base_names() {
+        assert_eq!(super::base_name("a.b[3]"), "a.b");
+        assert_eq!(super::base_name("a.b"), "a.b");
+        assert_eq!(super::base_name("a[x]"), "a[x]");
+        assert_eq!(super::base_name("a[]"), "a[]");
+    }
+}

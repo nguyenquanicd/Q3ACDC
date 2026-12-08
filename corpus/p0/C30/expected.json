@@ -1,0 +1,1 @@
+{ "exit_code": 0, "findings": [ { "rule": "NET-W02", "objects": ["i1", "i2"] } ] }

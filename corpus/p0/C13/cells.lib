@@ -1,0 +1,12 @@
+/* C13: vendor-style synchronizer cell modelled as a flop */
+library (c13lib) {
+  cell (SYNC2X1) {
+    ff (IQ, IQN) {
+      clocked_on : "CK";
+      next_state : "D";
+    }
+    pin (CK) { direction : input; clock : true; }
+    pin (D) { direction : input; }
+    pin (Q) { direction : output; function : "IQ"; }
+  }
+}

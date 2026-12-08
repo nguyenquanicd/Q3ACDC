@@ -1,0 +1,6 @@
+q3acdc 1
+top "t"
+netlist "nl.v"
+liberty "cells.lib"
+sdc "c.sdc"
+cdc "c.q3cdc"

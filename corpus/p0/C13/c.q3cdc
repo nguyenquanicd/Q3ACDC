@@ -1,0 +1,1 @@
+q3_cdc_sync_cell -stages 2 -clock CK -data D -output Q SYNC2X1

@@ -1,0 +1,1 @@
+{ "exit_code": 2, "findings": [ { "rule": "HDL-E01", "objects": [], "loc": "t.v:3:22" } ] }

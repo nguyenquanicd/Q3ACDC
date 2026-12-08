@@ -1,0 +1,3 @@
+{ "exit_code": 1, "findings": [
+  { "rule": "CDC-U02", "objects": ["data[0]", "q[0]"] },
+  { "rule": "CDC-U02", "objects": ["data[1]", "q[1]"] } ] }

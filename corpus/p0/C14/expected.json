@@ -1,0 +1,1 @@
+{ "exit_code": 0, "findings": [ { "rule": "CLK-I02", "objects": ["src", "dst"] } ] }

@@ -1,0 +1,3 @@
+{ "exit_code": 1, "crossings": 3, "findings": [
+  { "rule": "CDC-U01", "objects": ["a", "b", "u_bad.q"] },
+  { "rule": "CDC-S01", "objects": ["a", "u_good.s1"] } ] }

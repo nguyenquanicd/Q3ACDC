@@ -1,0 +1,6 @@
+{ "exit_code": 0, "findings": [
+  { "rule": "CDC-U01", "objects": ["a[1]", "q[1]"], "waived": true },
+  { "rule": "CDC-U01", "objects": ["a[3]", "q[3]"], "waived": true },
+  { "rule": "CON-W01", "objects": [], "loc": "w.q3cdc:2:1" },
+  { "rule": "NET-I01", "objects": ["a[0]"] },
+  { "rule": "NET-I01", "objects": ["a[2]"] } ] }

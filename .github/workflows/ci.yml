@@ -1,0 +1,104 @@
+# Q3ACDC P0 CI (spec §15): build, test, corpus, small benchmark on five platforms,
+# then check that every platform produced byte-identical reports (P0-PLT-02).
+name: ci
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: fmt
+        run: cargo fmt --all --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: no external dependencies (P0-PRD-02)
+        shell: bash
+        run: |
+          if grep -q '^source = ' Cargo.lock; then
+            echo "Cargo.lock contains a non-workspace package:"; grep -B2 '^source = ' Cargo.lock; exit 1
+          fi
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest,   name: windows-x86_64 }
+          - { os: ubuntu-latest,    name: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, name: linux-arm64 }
+          - { os: macos-latest,     name: macos-arm64 }
+          # Intel macOS runner label; update if GitHub renames or retires it.
+          - { os: macos-15-intel,   name: macos-x86_64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: test (unit + corpus) and write report hashes
+        shell: bash
+        env:
+          Q3ACDC_HASH_OUT: ${{ github.workspace }}/hashes-${{ matrix.name }}.txt
+        run: cargo test --workspace
+      - name: release build
+        shell: bash
+        run: cargo build --release
+        env:
+          # P0-PLT-04: static CRT on Windows (ignored elsewhere)
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
+      - name: small benchmark (100k cells, oracle check)
+        shell: bash
+        run: |
+          B=target/release
+          "$B/q3acdc-bench" gen bench100k --cells 100000 --domains 8
+          set +e
+          "$B/q3acdc" check bench100k/bench.q3acdc --quiet --json bench100k/report.json
+          code=$?
+          set -e
+          test "$code" = 1   # the generator always plants unsynchronized crossings
+          s01=$(grep -c '"rule": "CDC-S01"' bench100k/report.json)
+          u01=$(grep -c '"rule": "CDC-U01"' bench100k/report.json)
+          exp_s=$(grep '"CDC-S01"' bench100k/oracle.json | tr -dc 0-9)
+          exp_u=$(grep '"CDC-U01"' bench100k/oracle.json | tr -dc 0-9)
+          # each finding appears in findings, crossings and groups
+          test "$s01" = "$((exp_s * 3))" && test "$u01" = "$((exp_u * 3))"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hashes-${{ matrix.name }}
+          path: hashes-${{ matrix.name }}.txt
+
+  musl:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --release --target x86_64-unknown-linux-musl -p q3acdc-app
+
+  same-reports:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: hashes-*
+          merge-multiple: true
+      - name: compare report hashes across platforms
+        shell: bash
+        run: |
+          ls hashes-*.txt
+          ref=hashes-linux-x86_64.txt
+          for f in hashes-*.txt; do
+            diff -u "$ref" "$f" || { echo "reports differ: $f"; exit 1; }
+          done
+          echo "all platforms produced identical reports ($(wc -l < "$ref") cases)"
