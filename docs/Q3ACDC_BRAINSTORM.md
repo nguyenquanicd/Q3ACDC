@@ -3,6 +3,7 @@
 > Trạng thái: **đề xuất để thảo luận** (2026-12-07, bản 2). Không phải spec đã duyệt.
 > **Yêu cầu tối cao: 100% Rust, từ core đến GUI. GUI dùng GPUI.** Không có thành phần C/C++/Python/Tcl/JS nào trong sản phẩm. Report HTML chỉ là định dạng xuất phụ, không phải giao diện chính.
 > **Nền tảng bắt buộc: Windows, Linux và macOS** (CLI + GUI GPUI trên cả ba). Chi tiết ở mục 0.1.
+> **Thay đổi phạm vi (2026-12-09, chủ dự án quyết định):** chỉ còn Windows và Linux; bỏ macOS (build, đóng gói, ký, notarize, CI). Mốc P4 bỏ chạy 100M cell, scale tính theo 10M cell. Các chỗ nhắc macOS và 100M bên dưới giữ nguyên làm lịch sử thiết kế.
 > **Q3ACDC là tool độc lập.** Toàn bộ mã nguồn do Q3ACDC tự viết bằng Rust. Không chia sẻ crate, không phụ thuộc build và không gọi Q3AFORMAL lúc chạy.
 > `C:\HQuan\102_MyGithub\Q3AFORMAL` chỉ là **tài liệu tham khảo về cách xây một tool độc lập**: chính sách phụ thuộc, tổ chức crate, chứng thư kiểm lại được, kiểm thử đối chiếu.
 > Bản này thay thế khuyến nghị dùng slang/Yosys/rIC3/CaDiCaL trong `reports/Xây dựng tool CDC RDC Rust.md`. Các khuyến nghị đó vi phạm nguyên tắc không dùng mã của bên thứ ba và đã bị loại.

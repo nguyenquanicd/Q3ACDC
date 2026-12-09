@@ -7,6 +7,10 @@ use q3acdc_text::json::Json;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+#[cfg(feature = "heapstat")]
+#[global_allocator]
+static HEAP: q3acdc_base::heapstat::Counting = q3acdc_base::heapstat::Counting;
+
 const USAGE: &str = "\
 usage:
   q3acdc check   <manifest> [--json <file>] [--text <file>] [--html <file>] [--sarif <file>] [--threads <n>] [--cache <dir>] [--quiet]
@@ -431,11 +435,12 @@ fn real_main() -> Result<i32, String> {
                                 let mut v: Vec<(String, String, String)> = s
                                     .cells
                                     .iter()
-                                    .map(|c| {
+                                    .enumerate()
+                                    .map(|(i, c)| {
                                         (
                                             s.name_of(c).to_string(),
                                             format!("{:?}", { c.kind }),
-                                            s.sym(c.type_sym()).to_string(),
+                                            s.cell_type(i as u32).to_string(),
                                         )
                                     })
                                     .collect();

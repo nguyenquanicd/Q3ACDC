@@ -28,3 +28,7 @@ path = "src/lib.rs"
 
 [dev-dependencies]
 q3acdc-check = { path = "../q3acdc-check" }
+
+[features]
+# Count live heap bytes and print each phase's peak with Q3ACDC_TIMING=1.
+heapstat = []

@@ -77,7 +77,7 @@ impl Oracle<'_> {
                 Some(v) => {
                     let pin = sir
                         .cell_pins(c)
-                        .find(|&p| sir.pins[p].net == n)
+                        .find(|&p| sir.pin_net(p) == n)
                         .map(|p| sir.pin_name(p).to_string())
                         .unwrap();
                     Some((
@@ -111,22 +111,22 @@ impl Oracle<'_> {
         if { sir.cells[c as usize].kind } == CellKind::Comb(CombOp::Mux2) {
             let sel = pins
                 .iter()
-                .find(|&&p| sir.pins[p].role() == Role::Sel)
-                .map(|&p| sir.pins[p].net);
+                .find(|&&p| sir.pin(p).role() == Role::Sel)
+                .map(|&p| sir.pin_net(p));
             if let Some(v) = sel
                 .filter(|&s| s != NONE)
                 .and_then(|s| self.d.consts[s as usize])
             {
                 let data: Vec<u32> = pins
                     .iter()
-                    .filter(|&&p| sir.pins[p].role() == Role::In)
-                    .map(|&p| sir.pins[p].net)
+                    .filter(|&&p| sir.pin(p).role() == Role::In)
+                    .map(|&p| sir.pin_net(p))
                     .collect();
                 return data.get(v as usize).copied().into_iter().collect();
             }
         }
         pins.iter()
-            .map(|&p| &sir.pins[p])
+            .map(|&p| sir.pin(p))
             .filter(|p| {
                 matches!(
                     p.role(),
@@ -189,7 +189,7 @@ fn oracle_pairs(sir: &Sir, d: &Domains) -> Pairs {
         let latch = matches!(kind, CellKind::Latch { .. });
         let roots: Vec<u32> = sir
             .cell_pins(c)
-            .map(|p| &sir.pins[p])
+            .map(|p| sir.pin(p))
             .filter(|p| p.role() == Role::D || (!latch && p.role() == Role::En))
             .map(|p| p.net)
             .filter(|&n| n != NONE)
@@ -347,7 +347,7 @@ fn rdc_agrees(label: &str, o: &Outcome) -> usize {
                 }
                 if !k.is_sequential()
                     || c == s
-                    || !matches!(sir.pins[lp as usize].role(), Role::D | Role::En)
+                    || !matches!(sir.pin(lp as usize).role(), Role::D | Role::En)
                 {
                     continue;
                 }

@@ -513,8 +513,8 @@ pub fn tree_of(sir: &Sir, d: &Domains, c: u32) -> Node {
                 mux.kids.push((Pin::S, sel));
                 let ins = sir
                     .cell_pins(m)
-                    .filter(|&p| sir.pins[p].role() == Role::In)
-                    .map(|p| sir.pins[p].net);
+                    .filter(|&p| sir.pin(p).role() == Role::In)
+                    .map(|p| sir.pin_net(p));
                 for (pin, n) in [Pin::A, Pin::B].into_iter().zip(ins) {
                     let l = if n != NONE && through_bufs(sir, n) == q {
                         Label::SelfQ

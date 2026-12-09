@@ -11,7 +11,7 @@ Install
                 (installs to %LOCALAPPDATA%\Programs\Q3ACDC and adds bin to
                 your user PATH; -Prefix <dir> to choose, -NoPath to skip PATH,
                 -Uninstall to remove)
-  Linux, macOS: ./install.sh
+  Linux:        ./install.sh
                 (installs to ~/.local; --prefix <dir> to choose,
                 --uninstall to remove)
   Or run bin/q3acdc from this folder as it is.

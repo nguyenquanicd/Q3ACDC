@@ -3,7 +3,7 @@
 use q3acdc_base::FastMap as HashMap;
 use q3acdc_sdc::ObjectDb;
 use q3acdc_text::glob::glob_match;
-use q3acdc_text::{Loc, PackedLoc};
+use q3acdc_text::{Loc, LocTable};
 
 pub use crate::names::{Interner, Names, Sym};
 
@@ -96,7 +96,7 @@ impl Role {
 /// contiguous, so `Sir::pin_cell` finds it.
 #[derive(Clone, Copy)]
 pub struct Pin {
-    tag: u32,
+    pub(crate) tag: u32,
     pub net: u32,
 }
 
@@ -174,7 +174,7 @@ impl Role {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CellName(pub u32);
 
-/// Packed to 25 bytes (from 28). Read fields by value; a reference to a
+/// Packed to 14 bytes (the location lives in `Sir::cell_locs`). Read fields by value; a reference to a
 /// field is not allowed.
 #[derive(Clone, Copy, Debug)]
 #[repr(C, packed)]
@@ -183,11 +183,11 @@ pub struct Cell {
     /// Hierarchical instance name (internal form, `.` separated): index into
     /// `Sir::cell_names`; read it with `Sir::cell_name`.
     pub name: CellName,
-    /// Cell type (a `Sym`), and in bit 31 whether the cell is internal; read
-    /// them with [`Cell::type_sym`] and [`Cell::is_internal`].
-    pub(crate) ty: u32,
-    /// Source location, packed; read it with [`Cell::loc`].
-    pub at: PackedLoc,
+    /// Pin layout (an index into `Sir::layouts`: the cell type and its pins'
+    /// names and roles), and in bit 31 whether the cell is internal; read them
+    /// with `Sir::cell_type_sym` and [`Cell::is_internal`]. While the S-IR is
+    /// built it holds the type `Sym` instead.
+    pub(crate) lay: u32,
     /// First pin; the pins run to the next cell's `pin_start` (or the end).
     pub pin_start: u32,
 }
@@ -196,8 +196,15 @@ pub struct Cell {
 pub struct Sir {
     pub top: String,
     pub cells: Vec<Cell>,
+    /// Distinct pin layouts of the cells (type, then each pin's name and role
+    /// in order): a pin stores only its net, its name and role come from its
+    /// cell's layout. Read pins with `Sir::pin`.
+    pub layouts: Vec<PinLayout>,
+    /// Where each cell is instantiated: read it with `Sir::cell_loc`.
+    pub cell_locs: LocTable,
     pub cell_names: Names,
-    pub pins: Vec<Pin>,
+    /// Net of every pin (pins of a cell are contiguous): see `Sir::pin`.
+    pub pin_nets: Vec<u32>,
     /// Pin -> cell, as a rank query: bit `p` is set when pin `p` is the
     /// first pin of a cell, and `pin_rank[w]` counts the bits before word
     /// `w` (see `Sir::pin_cell`).
@@ -216,8 +223,8 @@ pub struct Sir {
     pub alias_ends: Vec<(u32, u32)>,
     /// Per net: driver pin (first, NONE if undriven), loc.
     pub net_driver: Vec<u32>,
-    /// Per net, packed: read it with `Sir::net_loc`.
-    pub net_locs: Vec<PackedLoc>,
+    /// Per net: read it with `Sir::net_loc`.
+    pub net_locs: LocTable,
     /// All driver pins per net (len > 1 means multiple drivers).
     /// Nets with more than one driver, one bit per net: see
     /// `Sir::net_multi_driven` (a net with none has `net_driver` NONE).
@@ -246,25 +253,66 @@ pub struct Sir {
     pub sdc_pins: HashMap<String, String>,
 }
 
+/// A cell type with the names and roles of its pins, in pin order.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PinLayout {
+    pub ty: Sym,
+    /// Each pin's name and role, packed as in [`Pin`].
+    pub(crate) tags: Box<[u32]>,
+}
+
 impl Cell {
-    pub fn loc(&self) -> Loc {
-        self.at.get()
-    }
-    /// The cell type; read it with `Sir::sym`.
-    pub fn type_sym(&self) -> Sym {
-        Sym::from_raw(self.ty & !(1 << 31))
-    }
     /// Generated node (Liberty function lowering, constants); named per rule L6.
     pub fn is_internal(&self) -> bool {
-        self.ty >> 31 == 1
+        self.lay >> 31 == 1
     }
-    pub(crate) fn pack_type(ty: Sym, internal: bool) -> u32 {
-        debug_assert!(ty.raw() < 1 << 31);
-        ty.raw() | (u32::from(internal) << 31)
+    pub(crate) fn layout(&self) -> usize {
+        (self.lay & !(1 << 31)) as usize
     }
 }
 
 impl Sir {
+    /// Pin `p`: its net, and the name and role its cell's layout gives it.
+    #[inline]
+    pub fn pin(&self, p: usize) -> Pin {
+        let c = self.pin_cell(p as u32) as usize;
+        let cell = self.cells[c];
+        let k = p - cell.pin_start as usize;
+        Pin {
+            tag: self.layouts[cell.layout()].tags[k],
+            net: self.pin_nets[p],
+        }
+    }
+    /// The net of pin `p`.
+    #[inline]
+    pub fn pin_net(&self, p: usize) -> u32 {
+        self.pin_nets[p]
+    }
+    pub fn pin_count(&self) -> usize {
+        self.pin_nets.len()
+    }
+    /// The pins of cell `c`, in order.
+    pub fn pins_of(&self, c: u32) -> impl Iterator<Item = (usize, Pin)> + '_ {
+        let r = self.cell_pins(c);
+        let tags = self.cell_tags(c);
+        r.zip(tags.iter()).map(|(p, &tag)| {
+            (
+                p,
+                Pin {
+                    tag,
+                    net: self.pin_nets[p],
+                },
+            )
+        })
+    }
+    #[inline]
+    pub(crate) fn cell_tags(&self, c: u32) -> &[u32] {
+        &self.layouts[self.cells[c as usize].layout()].tags
+    }
+    /// The type of cell `c`; read it with `Sir::sym`.
+    pub fn cell_type_sym(&self, c: u32) -> Sym {
+        self.layouts[self.cells[c as usize].layout()].ty
+    }
     /// Whether net `n` has more than one driver.
     pub fn net_multi_driven(&self, n: u32) -> bool {
         self.net_multi
@@ -283,7 +331,7 @@ impl Sir {
     }
     /// Build the pin -> cell lookup (after `cells` and `pins` are final).
     pub(crate) fn index_pins(&mut self) {
-        let np = self.pins.len();
+        let np = self.pin_nets.len();
         let mut starts = vec![0u64; np.div_ceil(64)];
         let mut empty = false;
         for (i, c) in self.cells.iter().enumerate() {
@@ -316,7 +364,11 @@ impl Sir {
     }
     /// Where net `n` is declared.
     pub fn net_loc(&self, n: u32) -> Loc {
-        self.net_locs[n as usize].get()
+        self.net_locs.get(n as usize)
+    }
+    /// Where cell `c` is instantiated.
+    pub fn cell_loc(&self, c: u32) -> Loc {
+        self.cell_locs.get(c as usize)
     }
     /// The net with this internal name (any of its aliases).
     pub fn net_by_name(&self, name: &str) -> Option<u32> {
@@ -417,13 +469,13 @@ impl Sir {
         self.cell_names.get(cell.name.0)
     }
     pub fn cell_type(&self, c: u32) -> &str {
-        self.syms.get(self.cells[c as usize].type_sym())
+        self.syms.get(self.cell_type_sym(c))
     }
     pub fn sym(&self, y: Sym) -> &str {
         self.syms.get(y)
     }
     pub fn pin_name(&self, p: usize) -> &str {
-        self.syms.get(self.pins[p].name())
+        self.syms.get(self.pin(p).name())
     }
     pub fn loads(&self, n: u32) -> &[u32] {
         let n = n as usize;
@@ -434,24 +486,28 @@ impl Sir {
         let end = self
             .cells
             .get(c + 1)
-            .map_or(self.pins.len(), |n| n.pin_start as usize);
+            .map_or(self.pin_nets.len(), |n| n.pin_start as usize);
         self.cells[c].pin_start as usize..end
     }
     pub fn pin_of(&self, c: u32, role: Role) -> Option<u32> {
-        self.cell_pins(c)
-            .find(|&p| self.pins[p].role() == role)
-            .map(|p| p as u32)
+        let st = self.cells[c as usize].pin_start;
+        self.cell_tags(c)
+            .iter()
+            .position(|&t| Role::from_code(t as u8) == role)
+            .map(|k| st + k as u32)
     }
     pub fn net_of(&self, c: u32, role: Role) -> u32 {
         self.pin_of(c, role)
-            .map(|p| self.pins[p as usize].net)
+            .map(|p| self.pin_nets[p as usize])
             .unwrap_or(NONE)
     }
     /// Output net of a cell (Out, Q or first BbOut).
     pub fn out_net(&self, c: u32) -> u32 {
-        self.cell_pins(c)
-            .find(|&p| self.pins[p].role().is_driver())
-            .map(|p| self.pins[p].net)
+        let st = self.cells[c as usize].pin_start as usize;
+        self.cell_tags(c)
+            .iter()
+            .position(|&t| Role::from_code(t as u8).is_driver())
+            .map(|k| self.pin_nets[st + k])
             .unwrap_or(NONE)
     }
     pub fn driver_cell(&self, n: u32) -> Option<u32> {
@@ -469,15 +525,14 @@ impl Sir {
         if !self.is_primitive_instance(c) {
             return None;
         }
-        self.cell_pins(c)
-            .map(|p| &self.pins[p])
+        self.pins_of(c)
+            .map(|(_, p)| p)
             .find(|p| self.sym(p.name()) == pin && p.net != NONE)
             .map(|p| p.net)
     }
     /// A user instance of a built-in `q3_*` primitive (one cell, pins named as in the netlist).
     pub fn is_primitive_instance(&self, c: u32) -> bool {
-        let cell = &self.cells[c as usize];
-        !cell.is_internal() && self.sym(cell.type_sym()).starts_with("q3_")
+        !self.cells[c as usize].is_internal() && self.cell_type(c).starts_with("q3_")
     }
     pub fn port_net(&self, name: &str) -> Option<u32> {
         self.ports.iter().find(|p| p.0 == name).map(|p| p.2)
@@ -541,7 +596,7 @@ impl ObjectDb for Sir {
             let name = self.cell_name(c);
             let sdc_cell = self.sdc_cells.get(name).map_or(name, |s| s.as_str());
             for p in self.cell_pins(c) {
-                let pin = &self.pins[p];
+                let pin = self.pin(p);
                 if pin.net == NONE {
                     continue;
                 }
@@ -573,11 +628,18 @@ impl Sir {
         vec![
             (
                 "cells",
-                self.cells.capacity() * size_of::<Cell>() + self.cell_names.heap_bytes(),
+                self.cells.capacity() * size_of::<Cell>()
+                    + self.cell_locs.heap_bytes()
+                    + self.cell_names.heap_bytes(),
             ),
             (
                 "pins",
-                self.pins.capacity() * size_of::<Pin>()
+                self.pin_nets.capacity() * 4
+                    + self
+                        .layouts
+                        .iter()
+                        .map(|l| l.tags.len() * 4 + 24)
+                        .sum::<usize>()
                     + self.pin_starts.capacity() * 8
                     + self.pin_rank.capacity() * 4
                     + self.pin_cell_map.as_ref().map_or(0, |m| m.capacity() * 4),
@@ -588,7 +650,7 @@ impl Sir {
                     + self.net_alias_names.heap_bytes()
                     + self.alias_ends.capacity() * 8,
             ),
-            ("net_loc", self.net_locs.capacity() * size_of::<PackedLoc>()),
+            ("net_loc", self.net_locs.heap_bytes()),
             (
                 "net_arrays",
                 (self.net_driver.capacity() + self.load_off.capacity() + self.load_pins.capacity())
@@ -636,7 +698,7 @@ mod size_tests {
     #[test]
     fn record_sizes() {
         assert_eq!(std::mem::size_of::<Pin>(), 8);
-        assert_eq!(std::mem::size_of::<Cell>(), 22);
+        assert_eq!(std::mem::size_of::<Cell>(), 14);
         assert_eq!(std::mem::size_of::<CellKind>(), 2);
         for r in [
             Role::In,

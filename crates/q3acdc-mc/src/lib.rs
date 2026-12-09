@@ -45,8 +45,8 @@ pub struct Ts {
 
 fn comb_ins(sir: &Sir, c: u32) -> Vec<u32> {
     sir.cell_pins(c)
-        .filter(|&p| matches!(sir.pins[p].role(), Role::In | Role::Sel))
-        .map(|p| sir.pins[p].net)
+        .filter(|&p| matches!(sir.pin(p).role(), Role::In | Role::Sel))
+        .map(|p| sir.pin_net(p))
         .collect()
 }
 
@@ -74,12 +74,12 @@ impl Ts {
                     stack.extend(comb_ins(sir, c));
                 }
                 CellKind::Flop { .. } | CellKind::Sync { .. } if sir.net_of(c, Role::Q) == n => {
-                    let key = d.seq_clocks[c as usize].clone();
+                    let key = d.seq_clocks[c as usize].to_vec();
                     let nt = ticks.len();
                     let tick = *ticks.entry(key).or_insert(nt);
                     let mut async_ctl = Vec::new();
                     for p in sir.cell_pins(c) {
-                        let pin = &sir.pins[p];
+                        let pin = sir.pin(p);
                         let (low, val) = match pin.role() {
                             Role::Rst { active_low } => (active_low, false),
                             Role::Set { active_low } => (active_low, true),
@@ -168,7 +168,7 @@ impl Ts {
             nets.extend(r.async_ctl.iter().map(|a| a.0));
         }
         for &c in &self.comb {
-            nets.extend(sir.cell_pins(c).map(|p| sir.pins[p].net));
+            nets.extend(sir.cell_pins(c).map(|p| sir.pin_net(p)));
         }
         nets.extend(self.inputs.iter().copied());
         nets.remove(&NONE);
@@ -187,7 +187,7 @@ impl Ts {
                 .map(|c| format!("{:?}", { sir.cells[c as usize].kind }));
             let clocks = sir
                 .driver_cell(r.q)
-                .map(|c| format!("{:?}", d.seq_clocks[c as usize]));
+                .map(|c| format!("{:?}", &d.seq_clocks[c as usize]));
             h.write_str(&format!(
                 "reg {} {} {} {:?} {} {c:?} {clocks:?}",
                 rk(r.q),
@@ -203,7 +203,7 @@ impl Ts {
         for &c in &self.comb {
             let pins: Vec<(String, String)> = sir
                 .cell_pins(c)
-                .map(|p| (format!("{:?}", sir.pins[p].role()), rk(sir.pins[p].net)))
+                .map(|p| (format!("{:?}", sir.pin(p).role()), rk(sir.pin_net(p))))
                 .collect();
             h.write_str(&format!("comb {:?} {pins:?}", {
                 sir.cells[c as usize].kind
@@ -395,7 +395,7 @@ impl<'a> Unroll<'a> {
                     // pins: In(A), In(B), Sel(S)
                     let (mut a, mut b, mut s) = (None, None, None);
                     for p in sir.cell_pins(c) {
-                        let pin = &sir.pins[p];
+                        let pin = sir.pin(p);
                         match pin.role() {
                             Role::In if a.is_none() => a = Some(pin.net),
                             Role::In => b = Some(pin.net),

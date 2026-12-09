@@ -27,7 +27,7 @@ type Attrs = BTreeMap<String, Vec<String>>;
 pub(crate) fn pin_label(sir: &Sir, c: u32, n: u32) -> String {
     let inst = sir.cell_name(c);
     sir.cell_pins(c)
-        .find(|&p| sir.pins[p].net == n && sir.pins[p].role() == Role::BbOut)
+        .find(|&p| sir.pin_net(p) == n && sir.pin(p).role() == Role::BbOut)
         .map(|p| format!("{inst}.{}", sir.pin_name(p)))
         .unwrap_or_else(|| inst.to_string())
 }
@@ -67,9 +67,9 @@ fn ip_clock(sir: &Sir, d: &Domains, m: &AccModule, c: u32, name: &str) -> Option
     let mut v: Vec<u32> = sir
         .cell_pins(c)
         .filter(|&q| {
-            split_index(sir.pin_name(q)).0 == split_index(name).0 && sir.pins[q].net != NONE
+            split_index(sir.pin_name(q)).0 == split_index(name).0 && sir.pin_net(q) != NONE
         })
-        .flat_map(|q| d.net_clocks[sir.pins[q].net as usize].iter().map(|e| e.0))
+        .flat_map(|q| d.net_clocks[sir.pin_net(q) as usize].iter().map(|e| e.0))
         .collect();
     v.sort();
     v.dedup();
@@ -118,7 +118,7 @@ pub fn bind(sir: &Sir, d: &mut Domains, mods: &[AccModule]) -> Binding {
         b.instances.entry(mi).or_default().push(c);
         let m = &mods[mi];
         for p in sir.cell_pins(c) {
-            let pin = &sir.pins[p];
+            let pin = sir.pin(p);
             if pin.net == NONE {
                 continue;
             }
@@ -256,8 +256,8 @@ fn ip_reset_roots(sir: &Sir, d: &Domains, m: &AccModule, c: u32, name: &str) -> 
     }
     let base = split_index(name).0;
     sir.cell_pins(c)
-        .filter(|&q| split_index(sir.pin_name(q)).0 == base && sir.pins[q].net != NONE)
-        .flat_map(|q| net_roots(sir, d, sir.pins[q].net))
+        .filter(|&q| split_index(sir.pin_name(q)).0 == base && sir.pin_net(q) != NONE)
+        .flat_map(|q| net_roots(sir, d, sir.pin_net(q)))
         .collect()
 }
 
@@ -296,10 +296,9 @@ pub fn check(sir: &Sir, d: &Domains, mods: &[AccModule], b: &Binding) -> Vec<Fin
         sir,
         d,
         lay: Layout { nc: d.clocks.len() },
-        bits: Vec::new(),
-        words: 0,
+        bits: Default::default(),
     };
-    let loc_of = |c: u32| sir.cells[c as usize].loc();
+    let loc_of = |c: u32| sir.cell_loc(c);
     let cname = |k: u32| d.clocks[k as usize].name.clone();
     let mut push = |_rule: &'static str, diag: Diag, group: Option<q3acdc_base::Fingerprint>| {
         out.push(Finding {
@@ -841,7 +840,7 @@ pub fn abstract_block(sir: &Sir, d: &Domains, res: &crate::CdcResult, top: &str)
                 for &lp in sir.loads(x) {
                     loads = true;
                     let c = sir.pin_cell(lp);
-                    let role = sir.pins[lp as usize].role();
+                    let role = sir.pin(lp as usize).role();
                     match sir.cells[c as usize].kind {
                         CellKind::Comb(_) | CellKind::Icg => {
                             comb_inputs(sir, d, c, &mut ins);
@@ -880,18 +879,18 @@ pub fn abstract_block(sir: &Sir, d: &Domains, res: &crate::CdcResult, top: &str)
                 set("type", vec!["async_reset".into()]);
                 let low = reset_loads.iter().any(|&c| {
                     sir.cell_pins(c).any(|p| {
-                        sir.pins[p].net == n
+                        sir.pin_net(p) == n
                             && matches!(
-                                sir.pins[p].role(),
+                                sir.pin(p).role(),
                                 Role::Rst { active_low: true } | Role::Set { active_low: true }
                             )
                     })
                 });
                 let high = reset_loads.iter().any(|&c| {
                     sir.cell_pins(c).any(|p| {
-                        sir.pins[p].net == n
+                        sir.pin_net(p) == n
                             && matches!(
-                                sir.pins[p].role(),
+                                sir.pin(p).role(),
                                 Role::Rst { active_low: false } | Role::Set { active_low: false }
                             )
                     })

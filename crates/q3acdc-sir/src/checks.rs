@@ -9,10 +9,8 @@ pub fn structural_checks(s: &Sir) -> Vec<Diag> {
     for n in 0..s.net_count() as u32 {
         let nu = n as usize;
         if s.net_multi_driven(n) {
-            let mut drivers: Vec<String> = s
-                .pins
-                .iter()
-                .enumerate()
+            let mut drivers: Vec<String> = (0..s.pin_count())
+                .map(|i| (i, s.pin(i)))
                 .filter(|(_, p)| p.net == n && p.role().is_driver())
                 .map(|(i, p)| format!("{}/{}", s.cell_name(s.pin_cell(i as u32)), s.sym(p.name())))
                 .collect();
@@ -44,11 +42,10 @@ pub fn structural_checks(s: &Sir) -> Vec<Diag> {
     for c in s.sequential_cells() {
         let q = s.net_of(c, Role::Q);
         if q == NONE || s.loads(q).is_empty() {
-            let cell = &s.cells[c as usize];
             d.push(
                 Diag::info(
                     "NET-I01",
-                    cell.loc(),
+                    s.cell_loc(c),
                     format!("sequential element '{}' has no load (kept)", s.cell_name(c)),
                 )
                 .with_objects(vec![s.cell_name(c).to_string()]),
@@ -66,7 +63,7 @@ fn comb_loops(s: &Sir) -> Vec<Diag> {
     let succ = |c: usize| -> Vec<usize> {
         let mut v = Vec::new();
         for p in s.cell_pins(c as u32) {
-            let pin = &s.pins[p];
+            let pin = s.pin(p);
             if pin.role().is_driver() && pin.net != NONE {
                 for &lp in s.loads(pin.net) {
                     let lc = s.pin_cell(lp) as usize;
@@ -141,7 +138,7 @@ fn comb_loops(s: &Sir) -> Vec<Diag> {
                         out.push(
                             Diag::warning(
                                 "NET-W02",
-                                s.cells[first].loc(),
+                                s.cell_loc(first as u32),
                                 format!(
                                     "combinational loop through {} cell(s): {}",
                                     names.len(),

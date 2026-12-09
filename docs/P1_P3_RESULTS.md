@@ -9,7 +9,7 @@ This document follows the roadmap in `docs/Q3ACDC_BRAINSTORM.md` §7. It records
 | **P1** | RTL front-end (Verilog-2005 subset, multi-module elaboration, generate/parameter, `define`/`include`); MCP/handshake recognition (S05); gray recognition (S06); reconvergence (R01); ternary glitch check; cone-hash grouping; waivers (`q3_cdc_waive`, CON-W01); HTML and SARIF 2.1.0 reports; **mutant tests (28/28 caught) and metamorphic tests** (§2.1); **fuzz tests** for every reader (§2.2); **GPUI GUI** `q3acdc-gui` (§3.4) | — |
 | **P2** | CDCL SAT solver (`q3acdc-sat`) with DRAT output; independent DRAT checker (`q3acdc-check`, library + CLI); RDC (A01, A02, S01, C01, G01); MTBF (CDC-T01); `set_input_delay`; **`SAFE_COMB`: SAT glitch check with a DRAT-checked proof** (§3.1); **SystemVerilog extensions** (§2.3) | Unpacked structs, unions, assignment patterns `'{...}`, interface arrays, virtual interfaces |
 | **P3** | `q3acdc-mc`: multi-clock BMC + k-induction (simple path); **PDR/IC3** when k-induction is inconclusive; formal check of bus coherency (F01/F02/F03); **every F01 proof is certified by DRAT** (F04 when certification fails); PDR counterexamples are replayed by BMC; **hierarchical summary** per block in JSON (`hierarchy`), text and HTML; **incremental analysis** (`--cache`, §3.2); **F02 counterexample traces in the report** (`witness`) and GUI view models for the waveform, the waiver editor and the cone schematic (`q3acdc cone`, §3.4); **template proofs**: every synchronizer template proven once (k-induction + DRAT), safe crossings inherit the certificate by hash (§3.7) | **block models**: analyze a block once and reuse its interface logic in a parent (§3.3); **Accellera CDC 1.0** Tcl abstractions: import with integration checks, export, SVA checked in simulation, IP-XACT (§3.8; IP-XACT namespace is a placeholder) |
-| **P4** | Multi-platform CI from P0; streaming zero-copy netlist lexer; chunked parallel netlist parsing; leaner elaborator, CDC and report; **1M cells: 8.2 s → 2.9 s → 1.5 s with name ids through the frontend (target ≤ 3 s met, §4)**; **memory: 1M-cell peak 1623 → 290 MB, S-IR 400 → 96.6 B/cell (target ≤ 100 met), streaming parse and elaboration; 10M cells in 37–45 s and 2.8 GB, findings equal to the oracle (§4.1)**; **packages and installers for Windows, Linux (glibc, static musl, aarch64) and macOS universal (§4.2)** | 100M cells needs ≈ 27 GB (a larger machine); signing and notarization are wired but wait for the owner's certificates; a release needs a git remote (§4.2) |
+| **P4** | Multi-platform CI from P0; streaming zero-copy netlist lexer; chunked parallel netlist parsing; leaner elaborator, CDC and report; **1M cells: 8.2 s → 2.9 s → 1.5 s with name ids through the frontend (target ≤ 3 s met, §4)**; **memory: 1M-cell peak 1623 → 290 MB, S-IR 400 → 96.6 B/cell (target ≤ 100 met), streaming parse and elaboration; 10M cells in about 30 s and 1.13 GB peak (2.79 GB before the 100M-cell memory work), findings equal to the oracle (§4.1, §4.1.1)**; **packages and installers for Windows and Linux (glibc, static musl, aarch64) (§4.2)** | Windows signing is wired but waits for the owner's certificate; a release and CI need a git remote (§4.2). macOS and 100M cells were dropped from the scope on 2026-12-09 |
 
 Code quality: `cargo fmt --check` and `cargo clippy --workspace --all-targets -D warnings` are clean, and every test target passes. The workspace still uses `std` only, and `Cargo.lock` contains no `source =` line.
 
@@ -177,7 +177,7 @@ Checked on Windows by running it and taking screenshots of every tab:
 - R12: the clock map and templates;
 - R12 waiver editor: a reason was typed and appended. The file received `q3_cdc_waive -rule CDC-S05 -from src -to cap -reason {...}`, and the test file was then removed.
 
-Linux and macOS builds of the GUI have not been run (no machine; see P4).
+The GUI has not been built on Linux (it needs the GPUI crates downloaded there).
 
 | Screen (brainstorm §7) | Model |
 |---|---|
@@ -531,6 +531,46 @@ The 1-thread and 4-thread reports are byte-identical, and the report after the S
 
 Pins keep their cell id because the fanout walks in domain and CDC read it on every step.
 
+### 4.1.1 Memory at scale
+
+The aim was to cut the peak by about 70%. Twelve changes were made, in two rounds. After each one, the 1M, 2M and 10M reports stayed byte-identical to the reports of the earlier binary, except the input fingerprints (see the change note below).
+
+1. **Compact domain tables** (`q3acdc-domain::compact`). Constant values take 2 bits per net. The clock set of each net and each sequential cell is an id (u16 or u32) into one table of distinct sets; during propagation only the nets that have clocks are stored.
+2. **CDC work marks sized by the cone, not the design.** `ConeMarks` is an open-addressed table with epoch stamps, so each thread's scratch grows with the cone it walks. Before, each thread had one array per net.
+3. **CDC results merged in order as they are produced.** `par_map_sink` hands results to one sink in item order, with bounded lookahead, so they are not all kept until the end. Receiver tables key on interned names and clock-set ids.
+4. **The netlist file is not held whole.** `parse_netlist_stream_file` reads the file in pieces (`q3acdc-base::textfile`, with the same normalization as `read_text`) and finds the statement cuts with a resumable `CutScanner`. The second pass reads each chunk back by its file offsets. The token fingerprint is computed on the same pieces (`TokenFp`).
+5. **Sparse source locations.** `LocTable` stores a full location every 64 entries and a small line and column delta for the rest. The cell record shrank from 22 to 14 bytes.
+6. **Pins store only their net.** A cell points to an interned pin layout (cell type plus the pin names and roles, shared by every cell of the same type and pin order), and the pin list is one `u32` net per pin.
+
+Elaboration also gives back its temporary lists earlier, reserves the full sizes after the first window of the netlist, and moves the net names into the S-IR without copying them.
+
+A second round removed the largest temporary memory:
+7. **No hidden name index in CDC.** A few name lookups (`Sir::cell_by_name`) built an index over every cell (about 160 MB at 10M) just to find cells whose ids were already known. Those lookups now use the ids directly.
+8. **Phase-1 bitsets packed.** The CDC phase-1 bitset of a net takes one lane of a `u64` (16 bits with 8 clocks) instead of a whole word when it is at most 32 bits wide.
+9. **No global table of names in the streamed top.** Name ids from the parser are local to each batch. Implicit nets are found through a table of net ids keyed by the elaborator's own net names, so no name is stored twice. This removed about 470 MB at the end of elaboration at 10M.
+10. **Leaner end of elaboration.** Only the nets of open blackbox pins are counted to resolve blackbox pin roles, where before every driven net was counted (about 144 MB). The pin records are split into nets and layouts before the load lists are built. The load lists are filled in place, without a second offset array. Name bytes are reserved with a 15% margin, because generated names get longer through a netlist and a full list would double.
+11. **Pins written as net ids while elaborating.** Each cell gets its interned pin layout when it is created, and elaboration keeps one `u32` net per pin (it kept an 8-byte record before). A blackbox pin whose role is resolved at the end gives its cell a new layout.
+12. **Findings are not copied.** The CDC findings move into the outcome instead of being cloned. They are sorted by borrowed keys and moved, not cloned. The report reuses them as they are when they are already in order.
+
+| 4 threads | Before | After |
+|---|---|---|
+| 2M cells, peak | 543 MB | 233 MB (−57%) |
+| 10M cells, peak | 2787 MB | 1131 MB (−59%) |
+| 10M cells, S-IR | 1031 MB (103 B/cell) | 765 MB (76.8 B/cell) |
+| 1M cells, S-IR | 96.6 B/cell | 74.8 B/cell |
+| 10M cells, parse (file in the OS cache) | 7.4 s | 5.0 s |
+| 10M cells, writing the report | 9–19 s | 4.6 s |
+
+The 1-thread and 4-thread reports are byte-identical to each other and to the reports from before this work (except the input fingerprints). At 10M, the peak is now in CDC (1.13 GB resident; heap about 1.09 GB). Elaboration peaks at 0.87 GB resident. The steady state after CDC is about 0.96 GB: 765 MB S-IR, 44 MB domains and about 155 MB of CDC results. The peak is 59% lower, short of the 70% target. The rest of the gap is mostly the S-IR itself (765 MB at 10M, of which cell and net names are about 270 MB): reaching 70% would need compressed names. Crossings holding name ids instead of strings were measured as worth only about 50 MB at 10M, against an API change in the report, view, GUI and MTBF code, so they were not changed.
+
+Parse time varies from 5 s to 25 s between runs. The variation is in reading the file: it sits on an NTFS-compressed folder and drops out of the OS cache between runs.
+
+**Fingerprint change.** The input fingerprint (`inputs[].fingerprint` in the report, and the cache key) is now the hash of the normalized text without a length prefix, because the file is hashed in pieces. Each fingerprint changed once, and existing caches miss once.
+
+**Known hasher bug, not fixed.** `Hasher128::write` drops the bytes left in its buffer when the next write is too short to fill the buffer. Fixing it would change every group id and cache key in existing reports, so it is left as is. `TokenFp` avoids it by writing whole 8-byte words until `finish`.
+
+**Allocation counter.** `cargo build --release -p q3acdc-app --features heapstat` adds a counting allocator (`q3acdc-base::heapstat`), and `Q3ACDC_TIMING=1` then prints live and peak heap for each phase.
+
 ### 4.2 Packaging (`packaging/`, `.github/workflows/release.yml`)
 
 `packaging/package.sh [--target <triple>] [--universal]` builds `q3acdc` and `q3acdc-check` with `--release --locked` in a target dir of its own (`target/package`) and writes to `dist/`:
@@ -540,7 +580,6 @@ Pins keep their cell id because the fanout walks in domain and CDC read it on ev
 | Windows x86-64 | `q3acdc-<ver>-windows-x86_64.zip` | static CRT (`+crt-static`): no VCRUNTIME DLL needed |
 | Linux x86-64, aarch64 | `q3acdc-<ver>-linux-<arch>.tar.gz` | glibc |
 | Linux x86-64 static | `q3acdc-<ver>-linux-x86_64-musl.tar.gz` | `--target x86_64-unknown-linux-musl`, runs on any distribution |
-| macOS | `q3acdc-<ver>-macos-universal.tar.gz` | `--universal`: arm64 and x86-64 joined with `lipo` |
 
 Each archive holds `bin/`, `docs/` (specification and results), `README.txt` and an installer, and its SHA-256 goes into `dist/SHA256SUMS`. The script runs `q3acdc version` as a smoke test, and when `Q3ACDC_SIGN_CMD` is set it runs that command on each binary before archiving.
 
@@ -548,9 +587,16 @@ Installers (user scope; nothing outside the prefix is changed):
 - `install.ps1 [-Prefix <dir>] [-NoPath] [-Uninstall]`: default `%LOCALAPPDATA%\Programs\Q3ACDC`; adds `bin` to the user PATH (not the machine PATH); `-Uninstall` removes the files and that PATH entry.
 - `install.sh [--prefix <dir>] [--uninstall]`: default `~/.local`; binaries in `<prefix>/bin`, docs in `<prefix>/share/q3acdc`.
 
-`release.yml` runs on a tag `v*` (or by hand, artifacts only): one job per platform above, then a publish job that merges the checksums, checks them with `sha256sum -c` and creates the GitHub release. Signing turns on per platform when the repository secrets exist: `signtool` with an RFC 3161 timestamp on Windows (`WINDOWS_CERT_PFX`, `WINDOWS_CERT_PASSWORD`); `codesign --options runtime --timestamp` in a temporary keychain on macOS (`MACOS_CERT_P12`, `MACOS_CERT_PASSWORD`, `MACOS_SIGN_IDENTITY`), then `notarytool submit --wait` (`APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_PASSWORD`). Signatures are verified before upload. Without the secrets the packages are built unsigned.
+`release.yml` runs on a tag `v*` (or by hand, artifacts only): one job per platform above, then a publish job that merges the checksums, checks them with `sha256sum -c` and creates the GitHub release. Signing turns on when the repository secrets exist: `signtool` with an RFC 3161 timestamp on Windows (`WINDOWS_CERT_PFX`, `WINDOWS_CERT_PASSWORD`). Signatures are verified before upload. macOS was dropped from the scope on 2026-12-09, together with its packaging, signing and notarization. Without the secrets the packages are built unsigned.
 
-Tested locally on Windows: the zip is 1.2 MB; the packaged `q3acdc.exe` imports only `KERNEL32`, `ntdll`, `bcryptprimitives` and `api-ms-win-core-synch` (no CRT DLL); `install.ps1` with a temporary prefix and `-NoPath` installed, ran case R01 (exit 0) and uninstalled cleanly, leaving the user PATH unchanged. `install.sh` was checked with `sh -n` and a simulated install. The Linux, musl and macOS jobs and signing have not run yet: the repo has no remote and no certificates.
+Tested locally on Windows: the zip is 1.2 MB; the packaged `q3acdc.exe` imports only `KERNEL32`, `ntdll`, `bcryptprimitives` and `api-ms-win-core-synch` (no CRT DLL); `install.ps1` with a temporary prefix and `-NoPath` installed, ran case R01 (exit 0) and uninstalled cleanly, leaving the user PATH unchanged. **Linux x86-64 (glibc) was run for real** in WSL2 (Ubuntu 24.04, kernel 6.18, Rust 1.100.1 stable):
+- `cargo build --release --locked --offline` builds the core with no crate download, because it is std only.
+- `cargo test --workspace` passes in full.
+- The reports of the 1M, 2M and 10M benches are byte-identical to the Windows reports, input fingerprints included, with 1 and 4 threads. The 10M peak is 1185 MB on Linux and 1131 MB on Windows.
+- `packaging/package.sh` built `q3acdc-0.1.0-linux-x86_64.tar.gz` (1.7 MB), and its checksum verifies. The binary needs only `libc`, `libm` and `libgcc_s`.
+- `install.sh --prefix <temp>` installed it. The installed binary ran cases R01 and R13 with the same exit codes as on Windows. `--uninstall` left no files.
+
+The musl and aarch64 Linux packages, the GUI on Linux, signing and CI have not run yet: the repo has no remote and there is no certificate.
 
 ## 5. Deviations and what remains
 
@@ -566,7 +612,7 @@ Tested locally on Windows: the zip is 1.2 MB; the packaged `q3acdc.exe` imports 
 | Slow oracle for P0-VER | **Done** (§2.4): naive path-enumeration extractor; equal to the engine on the corpus and on random netlists. It found one engine bug, now fixed |
 | CLI | `--text -` used to print the report twice (once as the file, once as the console summary). Fixed |
 | CI | `ci.yml` runs `cargo test --workspace`, so it already covers `q3acdc-sat`, `q3acdc-check`, `q3acdc-mc` and `q3acdc-hdl`. It has not run yet because the repo has no remote |
-| Packaging and signing | **Done** for packages and installers (§4.2). Signing and notarization run in `release.yml` once the owner adds the certificate secrets |
+| Packaging and signing | **Done** for packages and installers on Windows and Linux (§4.2). Windows signing runs in `release.yml` once the owner adds the certificate secrets |
 
 ## 6. How to run
 

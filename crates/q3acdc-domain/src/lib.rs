@@ -8,6 +8,9 @@ use q3acdc_sir::{CellKind, CombOp, NONE, Role, Sir};
 use q3acdc_text::{Diag, Loc};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+pub mod compact;
+pub use compact::{ClockSet, ClockSets, Consts, SparseClocks};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DefaultRel {
     Asynchronous,
@@ -78,12 +81,12 @@ pub struct ResetDomain {
 #[derive(Clone, Debug)]
 pub struct Domains {
     /// Per net: Some(v) when constant.
-    pub consts: Vec<Option<bool>>,
+    pub consts: Consts,
     pub clocks: Vec<ClockInfo>,
     /// Per net: clocks carried, with inversion flag.
-    pub net_clocks: Vec<Vec<(u32, bool)>>,
+    pub net_clocks: ClockSets,
     /// Per cell (sequential only): (clock, effective rising edge).
-    pub seq_clocks: Vec<Vec<(u32, bool)>>,
+    pub seq_clocks: ClockSets,
     rel: Vec<Rel>,
     rel_reason: Vec<&'static str>,
     pub port_domain: BTreeMap<u32, PortDomain>,
@@ -192,7 +195,7 @@ fn eval_comb(op: CombOp, ins: &[u8], sel: u8) -> u8 {
     }
 }
 
-fn constants(sir: &Sir, cons: &Constraints, diags: &mut Vec<Diag>) -> Vec<Option<bool>> {
+fn constants(sir: &Sir, cons: &Constraints, diags: &mut Vec<Diag>) -> Consts {
     const X: u8 = 2;
     let nn = sir.net_count();
     let mut val = vec![X; nn];
@@ -232,7 +235,7 @@ fn constants(sir: &Sir, cons: &Constraints, diags: &mut Vec<Diag>) -> Vec<Option
         let mut ins = Vec::new();
         let mut sel = X;
         for p in sir.cell_pins(c) {
-            let pin = &sir.pins[p];
+            let pin = sir.pin(p);
             let v = if pin.net == NONE {
                 X
             } else {
@@ -273,17 +276,21 @@ fn constants(sir: &Sir, cons: &Constraints, diags: &mut Vec<Diag>) -> Vec<Option
             }
         }
     }
-    val.into_iter()
-        .map(|v| if v == X { None } else { Some(v == 1) })
-        .collect()
+    let mut out = Consts::new(nn);
+    for (i, v) in val.into_iter().enumerate() {
+        if v != X {
+            out.set(i, Some(v == 1));
+        }
+    }
+    out
 }
 
 // ------------------------------------------------------------------ clocks
 
 struct ClockProp<'a> {
     sir: &'a Sir,
-    consts: &'a [Option<bool>],
-    net_clocks: Vec<Vec<(u32, bool)>>,
+    consts: &'a Consts,
+    net_clocks: SparseClocks,
     /// Nets where a generated clock is defined: propagation into them is blocked.
     blocked: Vec<bool>,
     derived_cells: BTreeSet<u32>,
@@ -291,7 +298,7 @@ struct ClockProp<'a> {
 
 impl ClockProp<'_> {
     fn add(&mut self, n: u32, e: (u32, bool), work: &mut VecDeque<u32>) {
-        let v = &mut self.net_clocks[n as usize];
+        let v = self.net_clocks.entry(n);
         if let Err(pos) = v.binary_search(&e) {
             v.insert(pos, e);
             work.push_back(n);
@@ -301,9 +308,9 @@ impl ClockProp<'_> {
     fn run(&mut self, mut work: VecDeque<u32>) {
         let sir = self.sir;
         while let Some(n) = work.pop_front() {
-            let entries = self.net_clocks[n as usize].clone();
+            let entries = self.net_clocks.get(n).to_vec();
             for &lp in sir.loads(n) {
-                let pin = &sir.pins[lp as usize];
+                let pin = sir.pin(lp as usize);
                 let c = sir.pin_cell(lp);
                 let cell = &sir.cells[c as usize];
                 let out = match cell.kind {
@@ -333,7 +340,7 @@ impl ClockProp<'_> {
                         {
                             let ins: Vec<usize> = sir
                                 .cell_pins(c)
-                                .filter(|&p| sir.pins[p].role() == Role::In)
+                                .filter(|&p| sir.pin(p).role() == Role::In)
                                 .collect();
                             let chosen = ins[sv as usize];
                             if chosen != lp as usize {
@@ -362,7 +369,7 @@ impl ClockProp<'_> {
 
 /// Backward trace from a net through combinational logic to its sources
 /// (input ports, sequential outputs, blackbox outputs).
-fn trace_sources(sir: &Sir, start: u32, consts: &[Option<bool>]) -> Vec<u32> {
+fn trace_sources(sir: &Sir, start: u32, consts: &Consts) -> Vec<u32> {
     let mut seen = BTreeSet::new();
     let mut leaves = BTreeSet::new();
     let mut stack = vec![start];
@@ -375,7 +382,7 @@ fn trace_sources(sir: &Sir, start: u32, consts: &[Option<bool>]) -> Vec<u32> {
             Some(c) => match sir.cells[c as usize].kind {
                 CellKind::Comb(_) | CellKind::Icg => {
                     for p in sir.cell_pins(c) {
-                        let pin = &sir.pins[p];
+                        let pin = sir.pin(p);
                         if matches!(pin.role(), Role::In | Role::Sel | Role::Clk) {
                             stack.push(pin.net);
                         }
@@ -398,7 +405,7 @@ pub fn infer(sir: &Sir, cons: &Constraints, opt: &Options) -> Domains {
     let mut prop = ClockProp {
         sir,
         consts: &consts,
-        net_clocks: vec![Vec::new(); nn],
+        net_clocks: SparseClocks::default(),
         blocked: vec![false; nn],
         derived_cells: BTreeSet::new(),
     };
@@ -439,8 +446,9 @@ pub fn infer(sir: &Sir, cons: &Constraints, opt: &Options) -> Domains {
         let id = clocks.len() as u32;
         let master = match &g.master {
             Some(m) => clocks.iter().position(|c| &c.name == m).map(|i| i as u32),
-            None => obj_net(sir, &g.source)
-                .and_then(|n| prop.net_clocks[n as usize].first().map(|e| e.0)),
+            None => {
+                obj_net(sir, &g.source).and_then(|n| prop.net_clocks.get(n).first().map(|e| e.0))
+            }
         };
         let (root, ratio, period) = match master {
             Some(m) => {
@@ -467,7 +475,7 @@ pub fn infer(sir: &Sir, cons: &Constraints, opt: &Options) -> Domains {
         for t in &cd.targets {
             match obj_net(sir, t) {
                 Some(n) => {
-                    prop.net_clocks[n as usize].clear();
+                    prop.net_clocks.clear(n);
                     prop.blocked[n as usize] = true;
                     nets.push(n);
                 }
@@ -505,11 +513,11 @@ pub fn infer(sir: &Sir, cons: &Constraints, opt: &Options) -> Domains {
     let mut inferred_src: BTreeSet<u32> = BTreeSet::new();
     for c in sir.sequential_cells() {
         let n = clk_net(c);
-        if n == NONE || !prop.net_clocks[n as usize].is_empty() || consts[n as usize].is_some() {
+        if n == NONE || !prop.net_clocks.get(n).is_empty() || consts[n as usize].is_some() {
             continue;
         }
         for leaf in trace_sources(sir, n, &consts) {
-            if prop.net_clocks[leaf as usize].is_empty() {
+            if prop.net_clocks.get(leaf).is_empty() {
                 inferred_src.insert(leaf);
             }
         }
@@ -544,7 +552,7 @@ pub fn infer(sir: &Sir, cons: &Constraints, opt: &Options) -> Domains {
         diags.push(
             Diag::warning(
                 "CLK-W02",
-                cell.loc(),
+                sir.cell_loc(c),
                 format!(
                     "clock passes through combinational cell '{}'",
                     sir.name_of(cell)
@@ -555,7 +563,7 @@ pub fn infer(sir: &Sir, cons: &Constraints, opt: &Options) -> Domains {
     }
 
     // per-sequential clocks
-    let mut seq_clocks = vec![Vec::new(); sir.cells.len()];
+    let mut seq_clocks = ClockSets::new(sir.cells.len());
     for c in sir.sequential_cells() {
         let cell = &sir.cells[c as usize];
         let n = clk_net(c);
@@ -567,7 +575,8 @@ pub fn infer(sir: &Sir, cons: &Constraints, opt: &Options) -> Domains {
         let mut v: Vec<(u32, bool)> = if n == NONE {
             Vec::new()
         } else {
-            prop.net_clocks[n as usize]
+            prop.net_clocks
+                .get(n)
                 .iter()
                 .map(|&(k, inv)| (k, base_rising ^ inv))
                 .collect()
@@ -578,7 +587,7 @@ pub fn infer(sir: &Sir, cons: &Constraints, opt: &Options) -> Domains {
             diags.push(
                 Diag::error(
                     "CLK-E01",
-                    cell.loc(),
+                    sir.cell_loc(c),
                     format!("sequential element '{}' has no clock", sir.name_of(cell)),
                 )
                 .with_objects(vec![sir.name_of(cell).to_string()]),
@@ -593,7 +602,7 @@ pub fn infer(sir: &Sir, cons: &Constraints, opt: &Options) -> Domains {
                 diags.push(
                     Diag::warning(
                         "CLK-W03",
-                        cell.loc(),
+                        sir.cell_loc(c),
                         format!(
                             "'{}' is clocked by {} clocks: {}",
                             sir.name_of(cell),
@@ -608,9 +617,11 @@ pub fn infer(sir: &Sir, cons: &Constraints, opt: &Options) -> Domains {
         // clock used as data
         let own_q = sir.net_of(c, Role::Q);
         for p in sir.cell_pins(c) {
-            let pin = &sir.pins[p];
+            let pin = sir.pin(p);
             if matches!(pin.role(), Role::D | Role::En) && pin.net != NONE {
-                let bad: Vec<u32> = prop.net_clocks[pin.net as usize]
+                let bad: Vec<u32> = prop
+                    .net_clocks
+                    .get(pin.net)
                     .iter()
                     .map(|e| e.0)
                     .filter(|&k| !clocks[k as usize].source_nets.contains(&own_q))
@@ -619,7 +630,7 @@ pub fn infer(sir: &Sir, cons: &Constraints, opt: &Options) -> Domains {
                     diags.push(
                         Diag::warning(
                             "CLK-W01",
-                            cell.loc(),
+                            sir.cell_loc(c),
                             format!(
                                 "clock '{}' reaches data pin {} of '{}'",
                                 clocks[bad[0] as usize].name,
@@ -632,7 +643,7 @@ pub fn infer(sir: &Sir, cons: &Constraints, opt: &Options) -> Domains {
                 }
             }
         }
-        seq_clocks[c as usize] = v;
+        seq_clocks.set(c as usize, v);
     }
 
     // relations
@@ -741,7 +752,7 @@ pub fn infer(sir: &Sir, cons: &Constraints, opt: &Options) -> Domains {
                 Some(k) => PortDomain::Clock(k as u32),
                 None => PortDomain::Async,
             }
-        } else if !prop.net_clocks[*net as usize].is_empty() {
+        } else if !prop.net_clocks.get(*net).is_empty() {
             PortDomain::ClockPort
         } else if opt.input_default == InputDefault::Asynchronous {
             PortDomain::Async
@@ -775,7 +786,7 @@ pub fn infer(sir: &Sir, cons: &Constraints, opt: &Options) -> Domains {
     let mut rmap: BTreeMap<(String, bool), usize> = BTreeMap::new();
     for c in sir.sequential_cells() {
         for p in sir.cell_pins(c) {
-            let pin = &sir.pins[p];
+            let pin = sir.pin(p);
             let active_low = match pin.role() {
                 Role::Rst { active_low } | Role::Set { active_low } => active_low,
                 _ => continue,
@@ -828,11 +839,20 @@ pub fn infer(sir: &Sir, cons: &Constraints, opt: &Options) -> Domains {
             .with_objects(vec![r.source.clone()]),
         );
     }
+    seq_clocks.freeze();
+    // elements per clock: count the cells of each distinct set once
+    let mut per_set = vec![0usize; seq_clocks.sets().len()];
+    for c in 0..seq_clocks.len() {
+        per_set[seq_clocks.id(c) as usize] += 1;
+    }
     for (i, c) in clocks.iter().enumerate() {
-        let cnt = seq_clocks
+        let cnt: usize = seq_clocks
+            .sets()
             .iter()
-            .filter(|v| v.iter().any(|e| e.0 == i as u32))
-            .count();
+            .zip(&per_set)
+            .filter(|(v, _)| v.iter().any(|e| e.0 == i as u32))
+            .map(|(_, k)| k)
+            .sum();
         diags.push(
             Diag::info(
                 "CLK-I01",
@@ -853,7 +873,7 @@ pub fn infer(sir: &Sir, cons: &Constraints, opt: &Options) -> Domains {
         }
     }
 
-    let net_clocks = prop.net_clocks;
+    let net_clocks = prop.net_clocks.into_sets(nn);
     Domains {
         consts,
         clocks,

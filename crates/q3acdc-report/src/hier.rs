@@ -62,7 +62,7 @@ fn is_error_rule(rule: &str) -> bool {
 /// Per-block totals, sorted by path. Empty for a flat design.
 pub fn summary(r: &ReportData) -> Vec<Block> {
     let mut m: BTreeMap<String, Block> = BTreeMap::new();
-    for f in sorted_findings(r.findings) {
+    for f in sorted_findings(r.findings).iter() {
         let Some(o) = owner(f.diag.rule, &f.diag.objects) else {
             continue;
         };

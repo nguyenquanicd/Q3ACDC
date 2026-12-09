@@ -195,6 +195,202 @@ impl<'a> Lexer<'a> {
 /// `;` inside comments, escaped identifiers and directive lines the lexer
 /// ignores. The first entry is the start of the file.
 pub fn statement_cuts(src: &str, chunk: usize) -> Vec<(usize, u32, u32)> {
+    let mut sc = CutScanner::new(chunk);
+    sc.feed(src.as_bytes());
+    sc.finish()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CutState {
+    Normal,
+    /// A `/` was seen; the next byte decides.
+    Slash,
+    LineComment,
+    /// Inside `/* */`; the flag: the previous byte was `*`.
+    BlockComment(bool),
+    /// Inside an escaped identifier (until whitespace).
+    Escaped,
+    /// After a backtick: the directive name so far.
+    Backtick,
+    /// A directive line the lexer ignores (until newline).
+    DirectiveLine,
+}
+
+/// Bytes that matter to [`CutScanner`] in its normal state.
+const SPECIAL: [bool; 256] = {
+    let mut t = [false; 256];
+    t[b'\n' as usize] = true;
+    t[b';' as usize] = true;
+    t[b'/' as usize] = true;
+    t[b'\\' as usize] = true;
+    t[b'`' as usize] = true;
+    t
+};
+
+/// [`statement_cuts`] over a text given in pieces, so a file never has to be
+/// held whole: feed the pieces in order, then [`CutScanner::finish`]. The
+/// cuts equal those of `statement_cuts` over the concatenation, wherever the
+/// pieces split it.
+pub struct CutScanner {
+    chunk: usize,
+    cuts: Vec<(usize, u32, u32)>,
+    /// Bytes consumed so far (absolute offset of the next byte).
+    pos: usize,
+    line: u32,
+    line_start: usize,
+    next: usize,
+    state: CutState,
+    name: [u8; 16],
+    name_len: usize,
+    /// A cut after a `;`, kept until a byte follows it (no cut at the end).
+    pending: Option<(usize, u32, u32)>,
+}
+
+impl CutScanner {
+    pub fn new(chunk: usize) -> CutScanner {
+        CutScanner {
+            chunk,
+            cuts: vec![(0, 1, 1)],
+            pos: 0,
+            line: 1,
+            line_start: 0,
+            next: chunk,
+            state: CutState::Normal,
+            name: [0; 16],
+            name_len: 0,
+            pending: None,
+        }
+    }
+
+    /// The cuts found so far, all final (a pending cut is not included).
+    pub fn cuts(&self) -> &[(usize, u32, u32)] {
+        &self.cuts
+    }
+
+    pub fn feed(&mut self, b: &[u8]) {
+        let mut i = 0;
+        while i < b.len() {
+            if let Some(p) = self.pending.take() {
+                self.cuts.push(p);
+            }
+            // runs of bytes that cannot change the state, skipped at once
+            let skip = match self.state {
+                CutState::Normal => b[i..].iter().position(|&c| SPECIAL[c as usize]),
+                CutState::LineComment | CutState::DirectiveLine => {
+                    b[i..].iter().position(|&c| c == b'\n')
+                }
+                _ => Some(0),
+            };
+            let j = skip.map_or(b.len(), |k| i + k);
+            self.pos += j - i;
+            i = j;
+            if i == b.len() {
+                break;
+            }
+            self.byte(b[i]);
+            self.pos += 1;
+            i += 1;
+        }
+    }
+
+    fn newline(&mut self) {
+        self.line += 1;
+        self.line_start = self.pos + 1;
+    }
+
+    fn byte(&mut self, c: u8) {
+        use CutState::*;
+        match self.state {
+            Slash => match c {
+                b'/' => self.state = LineComment,
+                b'*' => self.state = BlockComment(false),
+                _ => {
+                    self.state = Normal;
+                    self.normal(c);
+                }
+            },
+            LineComment | DirectiveLine => {
+                if c == b'\n' {
+                    self.state = Normal;
+                    self.newline();
+                }
+            }
+            BlockComment(star) => {
+                if star && c == b'/' {
+                    self.state = Normal;
+                    return;
+                }
+                if c == b'\n' {
+                    self.newline();
+                }
+                self.state = BlockComment(c == b'*');
+            }
+            Escaped => {
+                if c.is_ascii_whitespace() {
+                    self.state = Normal;
+                    self.normal(c);
+                }
+            }
+            Backtick => {
+                if c.is_ascii_alphanumeric() || c == b'_' {
+                    if self.name_len < self.name.len() {
+                        self.name[self.name_len] = c;
+                    }
+                    self.name_len += 1;
+                    return;
+                }
+                let n = &self.name[..self.name_len.min(self.name.len())];
+                let ignored = self.name_len <= self.name.len()
+                    && matches!(
+                        n,
+                        b"timescale" | b"celldefine" | b"endcelldefine" | b"default_nettype"
+                    );
+                if ignored {
+                    self.state = DirectiveLine;
+                    self.byte(c);
+                } else {
+                    self.state = Normal;
+                    self.normal(c);
+                }
+            }
+            Normal => self.normal(c),
+        }
+    }
+
+    fn normal(&mut self, c: u8) {
+        match c {
+            b'\n' => self.newline(),
+            b';' => {
+                let i = self.pos + 1;
+                if i >= self.next {
+                    self.pending = Some((i, self.line, (i - self.line_start) as u32 + 1));
+                    self.next = i + self.chunk;
+                }
+            }
+            b'/' => self.state = CutState::Slash,
+            b'\\' => self.state = CutState::Escaped,
+            b'`' => {
+                self.state = CutState::Backtick;
+                self.name_len = 0;
+            }
+            _ => {}
+        }
+    }
+
+    /// All cuts (an unterminated block comment simply runs to the end, as in
+    /// the whole-text scan).
+    pub fn finish(self) -> Vec<(usize, u32, u32)> {
+        self.cuts
+    }
+}
+
+#[cfg(test)]
+/// Reference whole-text scan (the original), for the equivalence test.
+/// Offsets (with line and column) just after statement-ending `;` tokens,
+/// about every `chunk` bytes: each starts a run of whole module items. Skips
+/// `;` inside comments, escaped identifiers and directive lines the lexer
+/// ignores. The first entry is the start of the file.
+pub(crate) fn statement_cuts_ref(src: &str, chunk: usize) -> Vec<(usize, u32, u32)> {
     let b = src.as_bytes();
     let mut cuts = vec![(0usize, 1u32, 1u32)];
     let (mut i, mut line, mut line_start) = (0usize, 1u32, 0usize);
@@ -267,6 +463,66 @@ pub fn lex<'a>(file: &Arc<str>, src: &'a str) -> Result<Vec<Token<'a>>, Diag> {
         out.push(t);
         if t.tok == Tok::Eof {
             return Ok(out);
+        }
+    }
+}
+
+#[cfg(test)]
+mod cut_tests {
+    use super::*;
+
+    /// Random texts rich in the bytes the scan treats specially, cut at
+    /// random places: the piecewise scan must equal the whole-text scan.
+    #[test]
+    fn piecewise_cuts_equal_whole_text_cuts() {
+        let alphabet: &[&[u8]] = &[
+            b";",
+            b";",
+            b";",
+            b"\n",
+            b" ",
+            b"a",
+            b"/",
+            b"*",
+            b"//",
+            b"/*",
+            b"*/",
+            b"\\",
+            b"`",
+            b"`timescale 1ns",
+            b"`celldefine",
+            b"`define X",
+            b"`default_nettype none",
+            b"x_9",
+            b"\t",
+            b"\r\n",
+        ];
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _ in 0..3000 {
+            let len = rnd(200);
+            let mut t = Vec::new();
+            for _ in 0..len {
+                t.extend_from_slice(alphabet[rnd(alphabet.len())]);
+            }
+            let src = String::from_utf8(t).unwrap();
+            let chunk = 1 + rnd(20);
+            let whole = statement_cuts_ref(&src, chunk);
+            let mut sc = CutScanner::new(chunk);
+            let b = src.as_bytes();
+            let mut i = 0;
+            while i < b.len() {
+                let j = (i + 1 + rnd(9)).min(b.len());
+                sc.feed(&b[i..j]);
+                i = j;
+            }
+            assert_eq!(sc.finish(), whole, "chunk {chunk} src {src:?}");
+            assert_eq!(statement_cuts(&src, chunk), whole);
         }
     }
 }

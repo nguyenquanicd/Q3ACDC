@@ -75,6 +75,15 @@ impl Names {
         self.buf.shrink_to_fit();
         self.ends.shrink_to_fit();
     }
+    /// Text bytes in use.
+    pub fn byte_len(&self) -> usize {
+        self.buf.len()
+    }
+    /// Room for `names` more names of `bytes` more text bytes, exactly.
+    pub fn reserve_exact(&mut self, names: usize, bytes: usize) {
+        self.buf.reserve_exact(bytes);
+        self.ends.reserve_exact(names);
+    }
     /// Heap bytes in use (diagnostics).
     pub fn heap_bytes(&self) -> usize {
         self.buf.capacity() + self.ends.capacity() * 4 + self.wraps.capacity() * 4

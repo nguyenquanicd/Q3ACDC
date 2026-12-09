@@ -78,7 +78,7 @@ pub fn cone_json(
                 let c = sir.driver_cell(n).unwrap_or(NONE);
                 let pin = sir
                     .cell_pins(c)
-                    .find(|&p| sir.pins[p].net == n && sir.pins[p].role() == Role::BbOut)
+                    .find(|&p| sir.pin_net(p) == n && sir.pin(p).role() == Role::BbOut)
                     .map(|p| sir.pin_name(p))
                     .unwrap_or("");
                 let clocks: Vec<String> = d.ip_src[&n]
@@ -91,7 +91,7 @@ pub fn cone_json(
                     .with("role", "source")
                     .with("domain", "clock")
                     .with("clocks", clocks)
-                    .with("location", sir.cells[c as usize].loc().to_string())
+                    .with("location", sir.cell_loc(c).to_string())
             }
             Key::Cell(c) => {
                 let cell = &sir.cells[c as usize];
@@ -135,7 +135,7 @@ pub fn cone_json(
                     .with("role", role)
                     .with("domain", domain)
                     .with("clocks", clocks)
-                    .with("location", cell.loc().to_string())
+                    .with("location", sir.cell_loc(c).to_string())
             }
         };
         let j = match (taint, key) {
@@ -153,14 +153,14 @@ pub fn cone_json(
     let cone_pins = |c: u32, is_dest: bool| -> Vec<(usize, u32)> {
         sir.cell_pins(c)
             .filter(|&p| {
-                let r = sir.pins[p].role();
+                let r = sir.pin(p).role();
                 if is_dest {
                     r == Role::D || (!latch && r == Role::En)
                 } else {
                     matches!(r, Role::In | Role::Sel | Role::Clk | Role::En | Role::Te)
                 }
             })
-            .map(|p| (p, sir.pins[p].net))
+            .map(|p| (p, sir.pin_net(p)))
             .filter(|&(_, n)| n != NONE && d.consts[n as usize].is_none())
             .collect()
     };

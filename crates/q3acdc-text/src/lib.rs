@@ -5,5 +5,5 @@ pub mod glob;
 pub mod istr;
 pub mod json;
 
-pub use diag::{Diag, FileName, Loc, PackedLoc, Severity};
+pub use diag::{Diag, FileName, Loc, LocTable, PackedLoc, Severity};
 pub use istr::IStr;

@@ -55,6 +55,33 @@ pub fn parse_netlist(file: &Arc<str>, src: &str) -> (SourceFile, Vec<Diag>) {
 /// the thread count.
 const PAR_CHUNK: usize = 1 << 20;
 
+/// Where the text of a chunk comes from: the whole text in memory, or the
+/// file read back by the raw offsets of the cuts (plus the end of the file).
+enum Src<'s> {
+    Mem(&'s str),
+    File {
+        rr: q3acdc_base::textfile::RangeReader,
+        raw: Vec<u64>,
+    },
+}
+
+impl Src<'_> {
+    /// Text of chunk `k`; None when the file cannot be read back.
+    fn chunk(&self, cuts: &[(usize, u32, u32)], k: usize) -> Option<std::borrow::Cow<'_, str>> {
+        match self {
+            Src::Mem(s) => {
+                let st = cuts[k].0;
+                let end = cuts.get(k + 1).map_or(s.len(), |c| c.0);
+                Some(std::borrow::Cow::Borrowed(&s[st..end]))
+            }
+            Src::File { rr, raw } => rr
+                .read(raw[k], raw[k + 1])
+                .ok()
+                .map(std::borrow::Cow::Owned),
+        }
+    }
+}
+
 /// Like `parse_netlist`, parsing a large file in chunks on up to `threads`
 /// workers. Chunks start after statement-ending `;` tokens, so each holds
 /// whole module items (and possibly module headers / `endmodule`); they are
@@ -152,7 +179,7 @@ pub fn parse_netlist_par(file: &Arc<str>, src: &str, threads: usize) -> (SourceF
 /// results in the order of `ks`.
 fn par_chunks(
     file: &Arc<str>,
-    src: &str,
+    src: &Src,
     cuts: &[(usize, u32, u32)],
     ks: &[usize],
     threads: usize,
@@ -168,9 +195,10 @@ fn par_chunks(
                 break;
             }
             let k = ks[j];
-            let (st, line, col) = cuts[k];
-            let end = cuts.get(k + 1).map_or(src.len(), |c| c.0);
-            let r = parse_chunk(file, &src[st..end], line, col, skip);
+            let (_, line, col) = cuts[k];
+            let r = src
+                .chunk(cuts, k)
+                .and_then(|t| parse_chunk(file, &t, line, col, skip));
             *slots[j].lock().unwrap_or_else(|e| e.into_inner()) = r;
         }
     };
@@ -193,7 +221,7 @@ fn par_chunks(
 /// delivered in source order, a window of chunks at a time.
 pub struct TopStream<'s> {
     file: Arc<str>,
-    src: &'s str,
+    src: Src<'s>,
     cuts: Vec<(usize, u32, u32)>,
     /// Chunks holding instances of the top, with the count each must give.
     chunks: Vec<(usize, usize)>,
@@ -206,9 +234,6 @@ pub struct TopStream<'s> {
     failed: bool,
     total: usize,
     top: String,
-    /// Names of the top's references so far, numbered in source order of
-    /// first use: the ids put in `Expr::Ref`.
-    ids: Interner,
 }
 
 impl TopStream<'_> {
@@ -238,8 +263,15 @@ impl TopStream<'_> {
             .map(|c| c.0)
             .filter(|k| !self.pre.contains_key(k))
             .collect();
-        let mut parsed =
-            par_chunks(&self.file, self.src, &self.cuts, &need, self.threads, false).into_iter();
+        let mut parsed = par_chunks(
+            &self.file,
+            &self.src,
+            &self.cuts,
+            &need,
+            self.threads,
+            false,
+        )
+        .into_iter();
         let mut per_chunk: Vec<Vec<Instance>> = Vec::with_capacity(win.len());
         for &(k, want) in &win {
             let got = match self.pre.remove(&k) {
@@ -265,11 +297,13 @@ impl TopStream<'_> {
         Some(out)
     }
 
-    /// Give every reference of the window's instances its name id. Each
+    /// Give every reference of the window's instances its name id, local to
+    /// the window (no table of every name is kept across windows). Each
     /// chunk numbers its names on its own thread; the chunks' names then
-    /// join the global numbering in chunk order, so ids follow the source
+    /// join the window's numbering in chunk order, so ids follow the source
     /// order of first use, whatever the thread count.
     fn number_refs(&mut self, chunks: &mut [Vec<Instance>]) {
+        let mut ids = Interner::default();
         let jobs: Vec<&mut Vec<Instance>> = chunks.iter_mut().collect();
         let local: Vec<Interner> = on_threads(jobs, self.threads, |insts| {
             let mut names = Interner::default();
@@ -280,7 +314,7 @@ impl TopStream<'_> {
             .iter()
             .map(|names| {
                 (0..names.len() as u32)
-                    .map(|l| self.ids.intern(names.get(Sym::from_raw(l))).raw())
+                    .map(|l| ids.intern(names.get(Sym::from_raw(l))).raw())
                     .collect()
             })
             .collect();
@@ -374,7 +408,93 @@ pub fn parse_netlist_stream<'s>(
     }
     let cuts = crate::lexer::statement_cuts(src, PAR_CHUNK);
     let all: Vec<usize> = (0..cuts.len()).collect();
-    let first = par_chunks(file, src, &cuts, &all, threads, true);
+    let src = Src::Mem(src);
+    let first = par_chunks(file, &src, &cuts, &all, threads, true);
+    stream_rest(file, src, cuts, first, threads, top)
+}
+
+/// [`parse_netlist_stream`] reading the file in pieces, so its text is never
+/// held whole: the first pass scans and parses it a window of chunks at a
+/// time; the second reads each chunk of the top back from the file. The
+/// results equal `parse_netlist_stream` over [`q3acdc_base::os::read_text`]
+/// of the file. `None` as there, and also when the file cannot be read: the
+/// caller then reads it whole and parses it normally (which reports errors).
+/// `on_piece` sees the normalised text in order, piece by piece (the first
+/// pass reads it all unless it gives up early).
+pub fn parse_netlist_stream_file(
+    file: &Arc<str>,
+    path: &std::path::Path,
+    threads: usize,
+    top: &str,
+    on_piece: &mut dyn FnMut(&str),
+) -> Option<(SourceFile, TopStream<'static>)> {
+    use q3acdc_base::textfile::{RangeReader, TextPieces};
+    let size = std::fs::metadata(path).ok()?.len();
+    if size < 4 * PAR_CHUNK as u64 {
+        return None;
+    }
+    let mut tp = TextPieces::open(path, 4 * PAR_CHUNK).ok()?;
+    let mut sc = crate::lexer::CutScanner::new(PAR_CHUNK);
+    let mut raw: Vec<u64> = vec![0];
+    let mut first: Vec<Option<Vec<Frag>>> = Vec::new();
+    // normalised text from the start of chunk `done` on
+    let mut buf = String::new();
+    let mut buf_start = 0usize;
+    let mut done = 0usize;
+    let mut window: Vec<(String, u32, u32)> = Vec::new();
+    let t = threads.max(1);
+    let flush = |window: &mut Vec<(String, u32, u32)>, first: &mut Vec<Option<Vec<Frag>>>| {
+        let jobs = std::mem::take(window);
+        first.extend(on_threads(jobs, t, |(text, line, col)| {
+            parse_chunk(file, &text, line, col, true)
+        }));
+    };
+    while let Some(pc) = tp.next_piece().ok()? {
+        on_piece(&pc.text);
+        buf.push_str(&pc.text);
+        let before = sc.cuts().len();
+        sc.feed(pc.text.as_bytes());
+        for c in &sc.cuts()[before..] {
+            // a new cut lies in this piece or at its very start
+            raw.push(pc.raw_of(c.0 - pc.start as usize));
+        }
+        let cuts = sc.cuts();
+        while done + 1 < cuts.len() {
+            let (st, line, col) = cuts[done];
+            let end = cuts[done + 1].0;
+            window.push((buf[st - buf_start..end - buf_start].to_string(), line, col));
+            done += 1;
+            if window.len() >= t {
+                flush(&mut window, &mut first);
+            }
+        }
+        let keep = cuts[done].0;
+        buf.drain(..keep - buf_start);
+        buf_start = keep;
+    }
+    let cuts = sc.finish();
+    let (st, line, col) = cuts[done];
+    window.push((buf[st - buf_start..].to_string(), line, col));
+    drop(buf);
+    flush(&mut window, &mut first);
+    raw.push(size);
+    let src = Src::File {
+        rr: RangeReader::open(path).ok()?,
+        raw,
+    };
+    stream_rest(file, src, cuts, first, threads, top)
+}
+
+/// The rest of a two-pass parse once every chunk went through the first
+/// (counting) pass.
+fn stream_rest<'s>(
+    file: &Arc<str>,
+    src: Src<'s>,
+    cuts: Vec<(usize, u32, u32)>,
+    first: Vec<Option<Vec<Frag>>>,
+    threads: usize,
+    top: &str,
+) -> Option<(SourceFile, TopStream<'s>)> {
     // which module is open at each chunk start; which chunks have instances
     let mut sf = SourceFile::default();
     let mut cur: Option<Module> = None;
@@ -435,7 +555,7 @@ pub fn parse_netlist_stream<'s>(
     }
     // instances of the other modules, in source order
     let mut pre = std::collections::HashMap::new();
-    let parsed = par_chunks(file, src, &cuts, &full, threads, false);
+    let parsed = par_chunks(file, &src, &cuts, &full, threads, false);
     for (&k, frags) in full.iter().zip(parsed) {
         let mut topv = Vec::new();
         let mut name = open_at[k].take();
@@ -473,7 +593,6 @@ pub fn parse_netlist_stream<'s>(
             failed: false,
             total,
             top: top.to_string(),
-            ids: Interner::default(),
         },
     ))
 }
@@ -1173,18 +1292,19 @@ mod tests {
             let (mut got, mut st) = parse_netlist_stream(&f, &src, threads, "m3").unwrap();
             assert_eq!(st.len(), 60_012);
             let mut insts = Vec::new();
-            while let Some(b) = st.next_batch() {
+            while let Some(mut b) = st.next_batch() {
+                // ids: within a batch, equal names have equal ids, numbered
+                // in order of first use
+                let mut seen: std::collections::HashMap<String, usize> = Default::default();
+                for_each_ref(&mut b, &mut |name, id| {
+                    let next = seen.len();
+                    let want = *seen.entry(name.to_string()).or_insert(next);
+                    assert_eq!(*id as usize, want, "{name}");
+                    *id = NO_ID;
+                });
                 insts.extend(b);
             }
             assert!(!st.failed());
-            // ids: equal names have equal ids, numbered in order of first use
-            let mut seen: std::collections::HashMap<String, usize> = Default::default();
-            for_each_ref(&mut insts, &mut |name, id| {
-                let next = seen.len();
-                let want = *seen.entry(name.to_string()).or_insert(next);
-                assert_eq!(*id as usize, want, "{name}");
-                *id = NO_ID;
-            });
             got.modules
                 .iter_mut()
                 .find(|m| m.name == "m3")
@@ -1213,6 +1333,71 @@ mod tests {
         let (_, mut st) = parse_netlist_stream(&f, &bad, 2, "m3").unwrap();
         while st.next_batch().is_some() {}
         assert!(st.failed());
+    }
+
+    /// The file-backed stream gives what the in-memory stream gives over the
+    /// file's normalised text, with LF or CRLF line ends and a BOM, and fails
+    /// the same way on a second-pass error.
+    #[test]
+    fn file_stream_matches_memory_stream() {
+        let f: Arc<str> = Arc::from("big.v");
+        let mut src = String::new();
+        for m in 0..4 {
+            src += &format!("module m{m}(input clk, input d, output q);\n  wire n0; // a ; b\n");
+            for i in 0..if m == 2 { 50_000 } else { 9_000 } {
+                src += &format!(
+                    "  wire n{};\n  /* c;\n */ q3_dff u{i} (.CK(clk), .D(n{i}), .Q(n{}));\n",
+                    i + 1,
+                    i + 1
+                );
+            }
+            src += "  assign q = n0;\nendmodule\n";
+        }
+        let collect = |st: &mut TopStream| {
+            let mut v = Vec::new();
+            while let Some(b) = st.next_batch() {
+                v.extend(b);
+            }
+            (format!("{v:?}"), st.failed())
+        };
+        let dir = std::env::temp_dir();
+        for (k, bytes) in [
+            src.clone().into_bytes(),
+            format!("\u{feff}{}", src.replace('\n', "\r\n")).into_bytes(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = dir.join(format!("q3acdc_fstream_{}_{k}.v", std::process::id()));
+            std::fs::write(&path, &bytes).unwrap();
+            let text = q3acdc_base::os::read_text(&path).unwrap();
+            for threads in [1, 3] {
+                let (want, mut ws) = parse_netlist_stream(&f, &text, threads, "m2").unwrap();
+                let (got, mut gs) =
+                    parse_netlist_stream_file(&f, &path, threads, "m2", &mut |_| {}).unwrap();
+                assert_eq!(format!("{want:?}"), format!("{got:?}"));
+                assert_eq!(ws.len(), gs.len());
+                assert_eq!(collect(&mut ws), collect(&mut gs));
+            }
+            std::fs::remove_file(&path).ok();
+        }
+        // a second-pass error fails the stream
+        let pos = src.find("module m2").unwrap();
+        let bad = format!(
+            "{}{}",
+            &src[..pos],
+            src[pos..].replacen("u30000 (", "u30000 ((", 1)
+        );
+        let path = dir.join(format!("q3acdc_fstream_{}_bad.v", std::process::id()));
+        std::fs::write(&path, &bad).unwrap();
+        let (_, mut st) = parse_netlist_stream_file(&f, &path, 2, "m2", &mut |_| {}).unwrap();
+        assert!(collect(&mut st).1);
+        std::fs::remove_file(&path).ok();
+        // missing or small files are not streamed
+        assert!(
+            parse_netlist_stream_file(&f, &dir.join("q3acdc_no_such.v"), 2, "m2", &mut |_| {})
+                .is_none()
+        );
     }
 
     #[test]

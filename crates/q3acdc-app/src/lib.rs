@@ -5,6 +5,7 @@ pub mod cache;
 pub mod cone;
 pub mod manifest;
 pub mod templates;
+pub mod tokenfp;
 
 use manifest::{FileKind, Manifest};
 use q3acdc_base::os::{join_rel, read_text};
@@ -251,62 +252,14 @@ pub fn relative_path(from: &Path, target: &Path) -> String {
 
 /// Token-level fingerprint: comments removed, whitespace runs collapsed (P0-INC-03).
 pub fn token_fingerprint(kind: &FileKind, src: &str) -> Fingerprint {
-    let mut out = String::with_capacity(src.len());
-    let b = src.as_bytes();
-    let mut i = 0;
-    let mut in_str = false;
-    let slash = matches!(kind, FileKind::Netlist | FileKind::Rtl | FileKind::Liberty);
-    while i < b.len() {
-        let c = b[i];
-        if in_str {
-            out.push(c as char);
-            if c == b'\\' && i + 1 < b.len() {
-                out.push(b[i + 1] as char);
-                i += 2;
-                continue;
-            }
-            if c == b'"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        if c == b'"' {
-            in_str = true;
-            out.push('"');
-            i += 1;
-        } else if slash && c == b'/' && b.get(i + 1) == Some(&b'/') {
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
-        } else if slash && c == b'/' && b.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                i += 1;
-            }
-            i += 2;
-        } else if !slash && c == b'#' {
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
-        } else if c.is_ascii_whitespace() {
-            if !out.ends_with(' ') && !out.is_empty() {
-                out.push(' ');
-            }
-            i += 1;
-        } else {
-            // copy a run of ordinary bytes at once; the run stops only at ASCII
-            // bytes, so it never splits a UTF-8 sequence
-            let st = i;
-            i += 1;
-            while i < b.len() && !matches!(b[i], b'"' | b'/' | b'#') && !b[i].is_ascii_whitespace()
-            {
-                i += 1;
-            }
-            out.push_str(&src[st..i]);
-        }
-    }
-    Fingerprint::of_str(out.trim_end())
+    let mut t = tokenfp::TokenFp::new(slash_comments(kind));
+    t.feed(src);
+    t.finish()
+}
+
+/// Whether a file kind has `//` and `/* */` comments (otherwise `#`).
+fn slash_comments(kind: &FileKind) -> bool {
+    matches!(kind, FileKind::Netlist | FileKind::Rtl | FileKind::Liberty)
 }
 
 fn is_input_rule(r: &str) -> bool {
@@ -377,13 +330,12 @@ fn finish(mut o: Outcome, diags: Vec<Diag>, extra: Vec<Finding>) -> Outcome {
         .collect();
     o.findings.extend(extra);
     apply_waivers(&mut o);
-    o.findings = q3acdc_report::sorted_findings(&o.findings);
-    o.exit_code = if has_input_error(
-        &o.findings
-            .iter()
-            .map(|f| f.diag.clone())
-            .collect::<Vec<_>>(),
-    ) {
+    o.findings = q3acdc_report::sort_findings(std::mem::take(&mut o.findings));
+    o.exit_code = if o
+        .findings
+        .iter()
+        .any(|f| f.diag.severity == Severity::Error && is_input_rule(f.diag.rule))
+    {
         EXIT_INPUT
     } else if o.findings.iter().any(|f| {
         f.diag.severity == Severity::Error
@@ -524,13 +476,47 @@ pub fn run_with_cache(
 
     // read all files
     let mut tm = Timer::new();
-    let reads: Vec<Result<String, String>> = par_map(&m.files, threads, |f| {
-        read_text(&join_rel(base, &f.path)).map_err(|e| e.to_string())
+    let stream_min: usize = std::env::var("Q3ACDC_STREAM_MIN")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(STREAM_MIN_BYTES);
+    let nl_idx: Vec<usize> = (0..m.files.len())
+        .filter(|&i| m.files[i].kind == FileKind::Netlist)
+        .collect();
+    // A lone large netlist of a netlist-only design is not read here: it is
+    // read piece by piece while it is parsed, so its text is never held whole
+    // (`parse_netlist_stream_file`).
+    let mut deferred: Option<(usize, usize)> = match nl_idx.as_slice() {
+        [i] if !m.files.iter().any(|f| f.kind == FileKind::Rtl)
+            && std::fs::metadata(join_rel(base, &m.files[*i].path))
+                .is_ok_and(|md| md.is_file() && md.len() >= stream_min as u64) =>
+        {
+            Some((*i, 0))
+        }
+        _ => None,
+    };
+    let all_idx: Vec<usize> = (0..m.files.len()).collect();
+    let reads: Vec<Option<Result<String, String>>> = par_map(&all_idx, threads, |&i| {
+        if deferred.is_some_and(|d| d.0 == i) {
+            return None;
+        }
+        Some(read_text(&join_rel(base, &m.files[i].path)).map_err(|e| e.to_string()))
     });
     let mut texts: BTreeMap<usize, String> = BTreeMap::new();
     for (i, (f, r)) in m.files.iter().zip(reads).enumerate() {
         match r {
-            Ok(s) => {
+            None => {
+                // fingerprint filled in once the file has been read
+                if let Some(d) = deferred.as_mut() {
+                    d.1 = out.inputs.len();
+                }
+                out.inputs.push(InputFile {
+                    kind: f.kind.as_str(),
+                    path: f.path.clone(),
+                    fingerprint: Fingerprint::of_str(""),
+                });
+            }
+            Some(Ok(s)) => {
                 out.inputs.push(InputFile {
                     kind: f.kind.as_str(),
                     path: f.path.clone(),
@@ -538,22 +524,43 @@ pub fn run_with_cache(
                 });
                 texts.insert(i, s);
             }
-            Err(e) => diags.push(
+            Some(Err(e)) => diags.push(
                 Diag::error("INP-E02", f.loc, format!("cannot read '{}': {e}", f.path))
                     .with_objects(vec![f.path.clone()]),
             ),
         }
     }
+    // read the deferred netlist after all (a fallback): text and fingerprint
+    let load_deferred = |deferred: &mut Option<(usize, usize)>,
+                         texts: &mut BTreeMap<usize, String>,
+                         inputs: &mut Vec<InputFile>,
+                         diags: &mut Vec<Diag>| {
+        let Some((i, slot)) = deferred.take() else {
+            return;
+        };
+        let f = &m.files[i];
+        match read_text(&join_rel(base, &f.path)) {
+            Ok(s) => {
+                inputs[slot].fingerprint = token_fingerprint(&f.kind, &s);
+                texts.insert(i, s);
+            }
+            Err(e) => {
+                inputs.remove(slot);
+                diags.push(
+                    Diag::error("INP-E02", f.loc, format!("cannot read '{}': {e}", f.path))
+                        .with_objects(vec![f.path.clone()]),
+                );
+            }
+        }
+    };
     if has_input_error(&diags) {
+        load_deferred(&mut deferred, &mut texts, &mut out.inputs, &mut diags);
         out.manifest = Some(m);
         return finish(out, diags, vec![]);
     }
 
     // parse netlists in parallel; merge in manifest order (P0-INC-05)
-    let nl_idx: Vec<usize> = (0..m.files.len())
-        .filter(|&i| m.files[i].kind == FileKind::Netlist)
-        .collect();
-    let parse_netlists = || -> (Vec<SourceFile>, Vec<Diag>) {
+    let parse_netlists = |texts: &BTreeMap<usize, String>| -> (Vec<SourceFile>, Vec<Diag>) {
         let parsed: Vec<(SourceFile, Vec<Diag>)> = par_map(&nl_idx, threads, |&i| {
             let file: Arc<str> = Arc::from(m.files[i].path.as_str());
             // a lone large netlist is parsed in parallel chunks itself
@@ -577,14 +584,42 @@ pub fn run_with_cache(
             .iter()
             .enumerate()
             .any(|(i, f)| f.kind == FileKind::Sdc && texts[&i].contains("sync_cell"));
+    if !consume {
+        load_deferred(&mut deferred, &mut texts, &mut out.inputs, &mut diags);
+        if has_input_error(&diags) {
+            out.manifest = Some(m);
+            return finish(out, diags, vec![]);
+        }
+    }
     // A very large lone netlist is parsed while it is elaborated, so its
     // instances never all exist at once (`parse_netlist_stream`).
-    let stream_min: usize = std::env::var("Q3ACDC_STREAM_MIN")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(STREAM_MIN_BYTES);
     let mut stream = None;
+    let mut streamed_file = None;
+    if let Some((i, slot)) = deferred {
+        let f = &m.files[i];
+        let file: Arc<str> = Arc::from(f.path.as_str());
+        let mut fp = tokenfp::TokenFp::new(slash_comments(&f.kind));
+        let r = q3acdc_netlist::parse_netlist_stream_file(
+            &file,
+            &join_rel(base, &f.path),
+            threads,
+            &m.top,
+            &mut |s| fp.feed(s),
+        );
+        if let Some((sf, st)) = r {
+            out.inputs[slot].fingerprint = fp.finish();
+            stream = Some(st);
+            streamed_file = Some(sf);
+        } else {
+            load_deferred(&mut deferred, &mut texts, &mut out.inputs, &mut diags);
+            if has_input_error(&diags) {
+                out.manifest = Some(m);
+                return finish(out, diags, vec![]);
+            }
+        }
+    }
     let (mut files, d) = match nl_idx.as_slice() {
+        _ if streamed_file.is_some() => (vec![streamed_file.take().unwrap()], Vec::new()),
         [i] if consume && texts[i].len() >= stream_min => {
             let file: Arc<str> = Arc::from(m.files[*i].path.as_str());
             match q3acdc_netlist::parse_netlist_stream(&file, &texts[i], threads, &m.top) {
@@ -592,10 +627,10 @@ pub fn run_with_cache(
                     stream = Some(st);
                     (vec![sf], Vec::new())
                 }
-                None => parse_netlists(),
+                None => parse_netlists(&texts),
             }
         }
-        _ => parse_netlists(),
+        _ => parse_netlists(&texts),
     };
     diags.extend(d);
     let mut lib = Library::default();
@@ -791,7 +826,12 @@ pub fn run_with_cache(
         Some((_, true)) => {
             // a chunk failed on the second pass: parse normally, which
             // reports the error
-            let (f, d) = parse_netlists();
+            load_deferred(&mut deferred, &mut texts, &mut out.inputs, &mut diags);
+            if has_input_error(&diags) {
+                out.manifest = Some(m);
+                return finish(out, diags, vec![]);
+            }
+            let (f, d) = parse_netlists(&texts);
             files = f;
             diags.extend(d);
             if has_input_error(&diags) {
@@ -837,7 +877,8 @@ pub fn run_with_cache(
     tm.mark("constraints");
     if !cons.sync_cells.is_empty() {
         if consume {
-            files = parse_netlists().0;
+            load_deferred(&mut deferred, &mut texts, &mut out.inputs, &mut diags);
+            files = parse_netlists(&texts).0;
         }
         let sc = cons.sync_cells.clone();
         let (sir2, ed2) = elaborate(&ElabInput {
@@ -897,7 +938,8 @@ pub fn run_with_cache(
     diags.extend(dom.diags.iter().cloned());
     let mut cdc = q3acdc_cdc::analyze(&sir, &dom, threads);
     tm.mark("cdc");
-    let mut extra = cdc.findings.clone();
+    // the findings move to the outcome's list (nothing reads them in `cdc` after)
+    let mut extra = std::mem::take(&mut cdc.findings);
     if !ip_mods.is_empty() {
         extra.extend(q3acdc_cdc::ip::check(&sir, &dom, &ip_mods, &ip_bind));
     }
@@ -962,7 +1004,10 @@ impl Timer {
         if self.on {
             let mem = q3acdc_base::os::memory()
                 .map(|(c, p)| format!("  rss {:>6} MB  peak {:>6} MB", c >> 20, p >> 20))
-                .unwrap_or_default();
+                .unwrap_or_default()
+                + &q3acdc_base::heapstat::take()
+                    .map(|(l, p)| format!("  heap {:>6} MB  phase peak {:>6} MB", l >> 20, p >> 20))
+                    .unwrap_or_default();
             eprintln!(
                 "[time] {what:<12} {:>8.3}s{mem}",
                 self.t.elapsed().as_secs_f64()
@@ -1127,5 +1172,118 @@ mod tests {
         assert_eq!(a, b);
         let c = token_fingerprint(&FileKind::Netlist, "module m; wire b; endmodule");
         assert_ne!(a, c);
+    }
+
+    /// The original whole-text normalisation, kept to check the streaming one.
+    /// Token-level fingerprint: comments removed, whitespace runs collapsed (P0-INC-03).
+    fn token_text_ref(kind: &FileKind, src: &str) -> String {
+        let mut out = String::with_capacity(src.len());
+        let b = src.as_bytes();
+        let mut i = 0;
+        let mut in_str = false;
+        let slash = matches!(kind, FileKind::Netlist | FileKind::Rtl | FileKind::Liberty);
+        while i < b.len() {
+            let c = b[i];
+            if in_str {
+                out.push(c as char);
+                if c == b'\\' && i + 1 < b.len() {
+                    out.push(b[i + 1] as char);
+                    i += 2;
+                    continue;
+                }
+                if c == b'"' {
+                    in_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            if c == b'"' {
+                in_str = true;
+                out.push('"');
+                i += 1;
+            } else if slash && c == b'/' && b.get(i + 1) == Some(&b'/') {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            } else if slash && c == b'/' && b.get(i + 1) == Some(&b'*') {
+                i += 2;
+                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i += 2;
+            } else if !slash && c == b'#' {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            } else if c.is_ascii_whitespace() {
+                if !out.ends_with(' ') && !out.is_empty() {
+                    out.push(' ');
+                }
+                i += 1;
+            } else {
+                // copy a run of ordinary bytes at once; the run stops only at ASCII
+                // bytes, so it never splits a UTF-8 sequence
+                let st = i;
+                i += 1;
+                while i < b.len()
+                    && !matches!(b[i], b'"' | b'/' | b'#')
+                    && !b[i].is_ascii_whitespace()
+                {
+                    i += 1;
+                }
+                out.push_str(&src[st..i]);
+            }
+        }
+        out.trim_end().to_string()
+    }
+
+    /// The streaming fingerprint, fed in random pieces, hashes exactly the
+    /// text the original normalisation produced.
+    #[test]
+    fn streaming_fingerprint_equals_whole_text() {
+        let parts: &[&str] = &[
+            "a", "b9", " ", "  ", "\n", "\t", "//", "/*", "*/", "/", "*", "#", "\"", "\\", "é",
+            "\u{a0}", "\u{85}", ";", "x y", "\r",
+        ];
+        let mut seed = 77u64;
+        let mut rnd = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for k in 0..4000 {
+            let mut src = String::new();
+            for _ in 0..rnd(60) {
+                src.push_str(parts[rnd(parts.len())]);
+            }
+            let kind = if k % 2 == 0 {
+                FileKind::Netlist
+            } else {
+                FileKind::Sdc
+            };
+            let want = {
+                let mut h = Hasher128::new();
+                h.write(token_text_ref(&kind, &src).as_bytes());
+                h.finish()
+            };
+            assert_eq!(token_fingerprint(&kind, &src), want, "{src:?}");
+            // in pieces split at char boundaries
+            let mut t = tokenfp::TokenFp::new(slash_comments(&kind));
+            let cs: Vec<(usize, char)> = src.char_indices().collect();
+            let mut i = 0;
+            while i < cs.len() {
+                let j = (i + 1 + rnd(5)).min(cs.len());
+                let end = cs.get(j).map_or(src.len(), |c| c.0);
+                t.feed(&src[cs[i].0..end]);
+                i = j;
+            }
+            assert_eq!(t.finish(), want, "pieces {src:?}");
+        }
+        // longer than the hasher buffer of the stream
+        let big: String = (0..40_000).map(|i| format!("w{i} /* c */ ;\n")).collect();
+        let mut h = Hasher128::new();
+        h.write(token_text_ref(&FileKind::Netlist, &big).as_bytes());
+        assert_eq!(token_fingerprint(&FileKind::Netlist, &big), h.finish());
     }
 }

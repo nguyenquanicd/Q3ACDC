@@ -97,10 +97,10 @@ fn data_nets(sir: &Sir, c: u32) -> impl Iterator<Item = u32> + '_ {
     let latch = matches!(sir.cells[c as usize].kind, CellKind::Latch { .. });
     sir.cell_pins(c)
         .filter(move |&p| {
-            let r = sir.pins[p].role();
+            let r = sir.pin(p).role();
             r == Role::D || (!latch && r == Role::En)
         })
-        .map(|p| sir.pins[p].net)
+        .map(|p| sir.pin_net(p))
         .filter(|&n| n != NONE)
 }
 
@@ -176,7 +176,7 @@ impl Taint {
                 let c = sir.pin_cell(lp);
                 let cell = &sir.cells[c as usize];
                 let kind = cell.kind;
-                let role = sir.pins[lp as usize].role();
+                let role = sir.pin(lp as usize).role();
                 let (out, val) = if matches!(kind, CellKind::Comb(_) | CellKind::Icg) {
                     let o = sir.out_net(c);
                     if o == NONE || d.consts[o as usize].is_some() {
@@ -255,8 +255,7 @@ pub fn reach(sir: &Sir, d: &Domains, seeds: &[u32], through_icg: bool) -> FastMa
                 if merge(sigma.entry(o).or_default(), &s) && o != n {
                     work.push_back(o);
                 }
-            } else if k.is_sequential()
-                && matches!(sir.pins[lp as usize].role(), Role::D | Role::En)
+            } else if k.is_sequential() && matches!(sir.pin(lp as usize).role(), Role::D | Role::En)
             {
                 let e = reach.entry(c).or_default();
                 for &t in &s {

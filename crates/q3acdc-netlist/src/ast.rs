@@ -50,9 +50,9 @@ pub enum Expr {
         sel: Sel,
         loc: Loc,
         /// Name id, or [`NO_ID`]. The instances of a streamed top module
-        /// ([`crate::TopStream`]) carry ids: equal ids, equal names, numbered
-        /// in source order of first use, so the elaborator indexes its symbol
-        /// table instead of hashing the name.
+        /// ([`crate::TopStream`]) carry ids local to their batch: within one
+        /// batch, equal ids mean equal names, numbered in source order of
+        /// first use, so the elaborator hashes each name once per batch.
         id: u32,
     },
     /// Constant bits, MSB first.

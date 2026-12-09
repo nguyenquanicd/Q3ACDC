@@ -282,3 +282,123 @@ mod packed_tests {
         assert_eq!(std::mem::size_of::<PackedLoc>(), 8);
     }
 }
+
+/// Locations of a long list (cells or nets), about 3 bytes each instead of
+/// 8: entries come in blocks of 64 sharing a base location; an entry in the
+/// base's file at most 65,534 lines below it with a column below 255 keeps
+/// only its line offset and column, any other goes to a side map. Lists built
+/// in source order (a netlist's cells and nets) almost never need the map.
+#[derive(Clone, Debug, Default)]
+pub struct LocTable {
+    base: Vec<PackedLoc>,
+    line_off: Vec<u16>,
+    col: Vec<u8>,
+    other: std::collections::HashMap<u32, PackedLoc>,
+}
+
+const LOC_BLOCK: usize = 64;
+const LOC_FAR: u16 = u16::MAX;
+
+impl LocTable {
+    pub fn len(&self) -> usize {
+        self.col.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.col.is_empty()
+    }
+    pub fn push(&mut self, l: Loc) {
+        let i = self.col.len();
+        if i.is_multiple_of(LOC_BLOCK) {
+            self.base.push(PackedLoc::new(l));
+        }
+        let b = self.base[i / LOC_BLOCK].get();
+        if l.file == b.file && l.line >= b.line && l.line - b.line < LOC_FAR as u32 && l.col < 255 {
+            self.line_off.push((l.line - b.line) as u16);
+            self.col.push(l.col as u8);
+        } else {
+            self.line_off.push(LOC_FAR);
+            self.col.push(255);
+            self.other.insert(i as u32, PackedLoc::new(l));
+        }
+    }
+    pub fn get(&self, i: usize) -> Loc {
+        let off = self.line_off[i];
+        if off == LOC_FAR && self.col[i] == 255 {
+            return self.other[&(i as u32)].get();
+        }
+        let b = self.base[i / LOC_BLOCK].get();
+        Loc {
+            file: b.file,
+            line: b.line + off as u32,
+            col: self.col[i] as u32,
+        }
+    }
+    pub fn reserve_exact(&mut self, n: usize) {
+        self.base.reserve_exact(n / LOC_BLOCK + 1);
+        self.line_off.reserve_exact(n);
+        self.col.reserve_exact(n);
+    }
+    pub fn shrink_to_fit(&mut self) {
+        self.base.shrink_to_fit();
+        self.line_off.shrink_to_fit();
+        self.col.shrink_to_fit();
+        self.other.shrink_to_fit();
+    }
+    /// Heap bytes in use (diagnostics).
+    pub fn heap_bytes(&self) -> usize {
+        self.base.capacity() * 8
+            + self.line_off.capacity() * 2
+            + self.col.capacity()
+            + self.other.capacity() * 16
+    }
+}
+
+#[cfg(test)]
+mod loc_table_tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_near_and_far() {
+        let a = FileName::from("a.v");
+        let b = FileName::from("b.v");
+        let mut t = LocTable::default();
+        let mut want = Vec::new();
+        for i in 0..1000u32 {
+            let l = match i % 7 {
+                0 => Loc {
+                    file: b,
+                    line: i,
+                    col: 3,
+                }, // other file
+                1 => Loc {
+                    file: a,
+                    line: 1,
+                    col: 1,
+                }, // above the base
+                2 => Loc {
+                    file: a,
+                    line: 10 * i,
+                    col: 300,
+                }, // wide column
+                3 => Loc {
+                    file: a,
+                    line: 100_000 + i,
+                    col: 2,
+                }, // far below
+                _ => Loc {
+                    file: a,
+                    line: 10 * i + 5,
+                    col: i % 200,
+                },
+            };
+            t.push(l);
+            want.push(l);
+        }
+        t.push(Loc::none());
+        want.push(Loc::none());
+        for (i, w) in want.iter().enumerate() {
+            assert_eq!(t.get(i), *w, "{i}");
+        }
+        assert_eq!(t.len(), want.len());
+    }
+}

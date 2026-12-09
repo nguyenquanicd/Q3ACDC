@@ -119,7 +119,7 @@ pub fn extract(sir: &Sir, summary: (usize, usize, usize)) -> BlockModel {
     }
     while let Some(n) = fwd.pop() {
         for &lp in sir.loads(n) {
-            let pin = &sir.pins[lp as usize];
+            let pin = sir.pin(lp as usize);
             if !is_data(pin.role()) {
                 continue; // clock and reset pins are reached from the elements
             }
@@ -137,7 +137,7 @@ pub fn extract(sir: &Sir, summary: (usize, usize, usize)) -> BlockModel {
             if !kind.is_sequential() {
                 // a gate: its other inputs must be driven, and it passes on
                 for p in sir.cell_pins(c) {
-                    let q = &sir.pins[p];
+                    let q = sir.pin(p);
                     if q.net == NONE {
                         continue;
                     }
@@ -163,7 +163,7 @@ pub fn extract(sir: &Sir, summary: (usize, usize, usize)) -> BlockModel {
             continue;
         }
         for &lp in sir.loads(q) {
-            let pin = &sir.pins[lp as usize];
+            let pin = sir.pin(lp as usize);
             let d = sir.pin_cell(lp);
             if pin.role() == Role::D
                 && { sir.cells[d as usize].kind }.is_sequential()
@@ -178,7 +178,7 @@ pub fn extract(sir: &Sir, summary: (usize, usize, usize)) -> BlockModel {
     for c in 0..nc as u32 {
         if { sir.cells[c as usize].kind } == CellKind::OutPort {
             for p in sir.cell_pins(c) {
-                let n = sir.pins[p].net;
+                let n = sir.pin_net(p);
                 if n != NONE {
                     back.push((n, false));
                 }
@@ -208,7 +208,7 @@ pub fn extract(sir: &Sir, summary: (usize, usize, usize)) -> BlockModel {
                 continue; // boundary register (its control pins come below)
             }
             for p in sir.cell_pins(c) {
-                let q = &sir.pins[p];
+                let q = sir.pin(p);
                 if q.net != NONE && !q.role().is_driver() {
                     back.push((q.net, full || !is_data(q.role())));
                 }
@@ -220,7 +220,7 @@ pub fn extract(sir: &Sir, summary: (usize, usize, usize)) -> BlockModel {
             if keep[c] && !queued_ctl[c] {
                 queued_ctl[c] = true;
                 for p in sir.cell_pins(c as u32) {
-                    let q = &sir.pins[p];
+                    let q = sir.pin(p);
                     if q.net != NONE && !q.role().is_driver() && !is_data(q.role()) {
                         back.push((q.net, true));
                         more = true;
@@ -264,7 +264,7 @@ pub fn extract(sir: &Sir, summary: (usize, usize, usize)) -> BlockModel {
         };
         let n = sir
             .cell_pins(c)
-            .map(|p| sir.pins[p].net)
+            .map(|p| sir.pin_net(p))
             .next()
             .unwrap_or(NONE);
         let id = if n == NONE { NONE } else { mnet(n, &mut nets) };
@@ -304,7 +304,7 @@ pub fn extract(sir: &Sir, summary: (usize, usize, usize)) -> BlockModel {
         let q = sir.out_net(c);
         let mut pins = Vec::new();
         for p in sir.cell_pins(c) {
-            let pin = &sir.pins[p];
+            let pin = sir.pin(p);
             let mut n = pin.net;
             if n != NONE && !pin.role().is_driver() && !kept_driver(n) {
                 // boundary register: data input tied to its own output
@@ -335,9 +335,9 @@ pub fn extract(sir: &Sir, summary: (usize, usize, usize)) -> BlockModel {
                 .get(name)
                 .map_or(name, |s| s.as_str())
                 .to_string(),
-            type_name: sir.sym(cell.type_sym()).to_string(),
+            type_name: sir.cell_type(c).to_string(),
             internal: cell.is_internal(),
-            loc: cell.loc(),
+            loc: sir.cell_loc(c),
             pins,
         });
     }

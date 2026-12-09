@@ -9,5 +9,7 @@ pub mod prim;
 
 pub use ast::*;
 pub use liberty::{LExpr, LibCell, LibKind, LibPin, Library, parse_liberty};
-pub use parser::{TopStream, parse_netlist, parse_netlist_par, parse_netlist_stream};
+pub use parser::{
+    TopStream, parse_netlist, parse_netlist_par, parse_netlist_stream, parse_netlist_stream_file,
+};
 pub use prim::{PrimDef, PrimKind, primitive};

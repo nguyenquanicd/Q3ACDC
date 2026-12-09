@@ -27,7 +27,7 @@ fn reset_info(sir: &Sir, d: &Domains, c: u32) -> ResetInfo {
     let mut comb_net = None;
     let mut ins = Vec::new();
     for p in sir.cell_pins(c) {
-        let pin = &sir.pins[p];
+        let pin = sir.pin(p);
         if !matches!(pin.role(), Role::Rst { .. } | Role::Set { .. })
             || pin.net == NONE
             || d.consts[pin.net as usize].is_some()
@@ -207,7 +207,7 @@ pub fn analyze_rdc(sir: &Sir, d: &Domains) -> (Vec<Finding>, Vec<u32>) {
         for &r in &info.roots {
             let e = agg
                 .entry((r, clocks_of(d, c)))
-                .or_insert((0, sir.cells[c as usize].loc()));
+                .or_insert((0, sir.cell_loc(c)));
             e.0 += 1;
         }
     }
@@ -253,7 +253,7 @@ pub fn analyze_rdc(sir: &Sir, d: &Domains) -> (Vec<Finding>, Vec<u32>) {
                 out.push(Finding {
                     diag: Diag::info(
                         "RDC-S01",
-                        sir.cells[drv as usize].loc(),
+                        sir.cell_loc(drv),
                         format!(
                             "reset synchronizer '{}' recognised for clock '{ckname}'",
                             sir.name_of(&sir.cells[drv as usize])
@@ -276,7 +276,7 @@ pub fn analyze_rdc(sir: &Sir, d: &Domains) -> (Vec<Finding>, Vec<u32>) {
         if let Some(n) = info.comb_net {
             let e = comb
                 .entry(n)
-                .or_insert((BTreeSet::new(), 0, sir.cells[c as usize].loc()));
+                .or_insert((BTreeSet::new(), 0, sir.cell_loc(c)));
             e.0.extend(info.roots.iter().copied());
             e.1 += 1;
         }
@@ -338,7 +338,7 @@ pub fn analyze_rdc(sir: &Sir, d: &Domains) -> (Vec<Finding>, Vec<u32>) {
                 meta.push(c);
             }
             out.push(Finding {
-                diag: Diag::warning("RDC-C01", sir.cells[c as usize].loc(), format!("reset domain crossing: '{sn}' is cleared by '{rname}' but receiver '{dn}' has {dres}"))
+                diag: Diag::warning("RDC-C01", sir.cell_loc(c), format!("reset domain crossing: '{sn}' is cleared by '{rname}' but receiver '{dn}' has {dres}"))
                     .with_objects(vec![sn.clone(), dn.clone()]),
                 group: Some(gid(&["RDC-C01", &rname, &group_name(&sn), &group_name(&dn)])),
                 waiver: None,

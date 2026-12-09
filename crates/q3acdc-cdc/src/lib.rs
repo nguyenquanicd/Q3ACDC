@@ -5,18 +5,20 @@
 //! (epoch-marked), then classification of the receiving structure.
 
 pub mod ip;
+mod marks;
 pub mod mtbf;
 pub mod rdc;
 pub mod scheme;
 pub mod taint;
 
-use q3acdc_base::par::par_map_with;
+use q3acdc_base::intern::{Interner, Sym};
+use q3acdc_base::par::par_map_sink;
 use q3acdc_base::{Fingerprint, Hasher128};
 use q3acdc_domain::{Domains, PortDomain, Rel};
 use q3acdc_sir::{CellKind, CombOp, NONE, Role, Sir};
 use q3acdc_text::{Diag, Loc};
 use scheme::{Matcher, Scheme, through_bufs};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 #[derive(Clone, Debug)]
 pub struct Crossing {
@@ -158,6 +160,26 @@ struct Source {
     name: String,
     dom: SrcDom,
     static_decl: bool,
+    /// The driving cell (`NONE` for a static combinational net).
+    cell: u32,
+}
+
+impl Source {
+    /// The non-port cell named like the source, as `Sir::cell_by_name`
+    /// gives it, without building the name index when the source is its
+    /// own driving cell (cell names are unique).
+    fn named_cell(&self, sir: &Sir) -> Option<u32> {
+        if self.cell != NONE
+            && !matches!(
+                sir.cells[self.cell as usize].kind,
+                CellKind::InPort | CellKind::OutPort
+            )
+            && sir.cell_name(self.cell) == self.name
+        {
+            return Some(self.cell);
+        }
+        sir.cell_by_name(&self.name)
+    }
 }
 
 /// Bit layout of the phase-1 table: clocks 0..nc, then ASYNC, then NODOM.
@@ -247,8 +269,8 @@ fn comb_inputs(sir: &Sir, d: &Domains, c: u32, out: &mut Vec<u32>) {
         {
             let ins: Vec<u32> = sir
                 .cell_pins(c)
-                .filter(|&p| sir.pins[p].role() == Role::In)
-                .map(|p| sir.pins[p].net)
+                .filter(|&p| sir.pin(p).role() == Role::In)
+                .map(|p| sir.pin_net(p))
                 .collect();
             if let Some(&n) = ins.get(v as usize) {
                 out.push(n);
@@ -257,7 +279,7 @@ fn comb_inputs(sir: &Sir, d: &Domains, c: u32, out: &mut Vec<u32>) {
         }
     }
     for p in sir.cell_pins(c) {
-        let pin = &sir.pins[p];
+        let pin = sir.pin(p);
         if matches!(
             pin.role(),
             Role::In | Role::Sel | Role::Clk | Role::En | Role::Te
@@ -272,10 +294,10 @@ fn data_nets(sir: &Sir, c: u32) -> Vec<u32> {
     let latch = matches!(sir.cells[c as usize].kind, CellKind::Latch { .. });
     sir.cell_pins(c)
         .filter(|&p| {
-            let r = sir.pins[p].role();
+            let r = sir.pin(p).role();
             r == Role::D || (!latch && r == Role::En)
         })
-        .map(|p| sir.pins[p].net)
+        .map(|p| sir.pin_net(p))
         .filter(|&n| n != NONE)
         .collect()
 }
@@ -284,16 +306,98 @@ struct Ctx<'a> {
     sir: &'a Sir,
     d: &'a Domains,
     lay: Layout,
-    /// Phase-1 bitsets per net, `words` u64 per net in one flat array.
-    bits: Vec<u64>,
+    /// Phase-1 bitsets per net.
+    bits: BitRows,
+}
+
+/// One bitset of `width` bits per net. Up to 32 bits, several nets share a
+/// `u64` (each in a power-of-two lane); wider sets take whole words.
+#[derive(Default)]
+struct BitRows {
+    /// Bits per lane when packed, 0 when each net takes `words` words.
+    lane: usize,
     words: usize,
+    data: Vec<u64>,
+}
+
+impl BitRows {
+    fn new(width: usize, nn: usize) -> BitRows {
+        if width <= 32 {
+            let lane = width.next_power_of_two().max(1);
+            BitRows {
+                lane,
+                words: 1,
+                data: vec![0; nn.div_ceil(64 / lane)],
+            }
+        } else {
+            let words = width.div_ceil(64);
+            BitRows {
+                lane: 0,
+                words,
+                data: vec![0; nn * words],
+            }
+        }
+    }
+
+    /// Word and shift of bit 0 of net `n`'s row (packed form).
+    fn at(&self, n: usize) -> (usize, usize) {
+        let per = 64 / self.lane;
+        (n / per, (n % per) * self.lane)
+    }
+
+    fn lane_mask(&self) -> u64 {
+        if self.lane == 64 {
+            u64::MAX
+        } else {
+            (1u64 << self.lane) - 1
+        }
+    }
+
+    fn set(&mut self, n: usize, i: usize) {
+        if self.lane > 0 {
+            let (w, sh) = self.at(n);
+            self.data[w] |= 1 << (sh + i);
+        } else {
+            self.data[n * self.words + i / 64] |= 1 << (i % 64);
+        }
+    }
+
+    /// `row(dst) |= row(src)`; whether it changed.
+    fn or_into(&mut self, dst: usize, src: usize) -> bool {
+        if self.lane > 0 {
+            let (sw, ss) = self.at(src);
+            let v = (self.data[sw] >> ss) & self.lane_mask();
+            let (dw, ds) = self.at(dst);
+            let old = self.data[dw];
+            self.data[dw] = old | (v << ds);
+            self.data[dw] != old
+        } else {
+            let (si, di) = (src * self.words, dst * self.words);
+            let mut changed = false;
+            for w in 0..self.words {
+                let nv = self.data[di + w] | self.data[si + w];
+                changed |= nv != self.data[di + w];
+                self.data[di + w] = nv;
+            }
+            changed
+        }
+    }
+
+    /// Whether row `n` meets `mask` (words of the row, LSB first).
+    fn meets(&self, n: usize, mask: &[u64]) -> bool {
+        if self.lane > 0 {
+            let (w, sh) = self.at(n);
+            (self.data[w] >> sh) & self.lane_mask() & mask[0] != 0
+        } else {
+            self.data[n * self.words..(n + 1) * self.words]
+                .iter()
+                .zip(mask)
+                .any(|(a, b)| a & b != 0)
+        }
+    }
 }
 
 impl Ctx<'_> {
-    fn net_bits(&self, n: u32) -> &[u64] {
-        &self.bits[n as usize * self.words..(n as usize + 1) * self.words]
-    }
-
     /// Leaf classification of a net driven by a non-combinational element.
     fn leaf_source(&self, n: u32) -> Option<Source> {
         let sir = self.sir;
@@ -345,15 +449,14 @@ impl Ctx<'_> {
             name,
             dom,
             static_decl,
+            cell: c,
         })
     }
 
     fn phase1(&mut self) {
         let sir = self.sir;
-        let words = self.lay.width().div_ceil(64);
         let nn = sir.net_count();
-        self.words = words;
-        self.bits = vec![0u64; words * nn];
+        self.bits = BitRows::new(self.lay.width(), nn);
         let mut work = VecDeque::new();
         let mut queued = vec![false; nn];
         for n in 0..nn as u32 {
@@ -361,8 +464,8 @@ impl Ctx<'_> {
                 continue;
             }
             if let Some(s) = self.leaf_source(n) {
-                let b = &mut self.bits[n as usize * words..(n as usize + 1) * words];
-                let mut set = |i: usize| b[i / 64] |= 1 << (i % 64);
+                let b = &mut self.bits;
+                let mut set = |i: usize| b.set(n as usize, i);
                 match &s.dom {
                     SrcDom::Clocks(v) => v.iter().for_each(|&k| set(k as usize)),
                     SrcDom::AsyncInput(_) | SrcDom::Unknown(_) => set(self.lay.async_bit()),
@@ -382,7 +485,7 @@ impl Ctx<'_> {
                 // cone walk (CDC-Q01): the filter must let its loads through even
                 // when everything feeding it is in the destination's domain
                 let i = self.lay.async_bit();
-                self.bits[n as usize * words + i / 64] |= 1 << (i % 64);
+                self.bits.set(n as usize, i);
                 work.push_back(n);
                 queued[n as usize] = true;
             }
@@ -406,13 +509,7 @@ impl Ctx<'_> {
                 if out == NONE || self.d.consts[out as usize].is_some() {
                     continue;
                 }
-                let (si, di) = (n as usize * words, out as usize * words);
-                let mut changed = false;
-                for w in 0..words {
-                    let nv = self.bits[di + w] | self.bits[si + w];
-                    changed |= nv != self.bits[di + w];
-                    self.bits[di + w] = nv;
-                }
+                let changed = self.bits.or_into(out as usize, n as usize);
                 if changed && !queued[out as usize] {
                     queued[out as usize] = true;
                     work.push_back(out);
@@ -478,26 +575,17 @@ impl Ctx<'_> {
                 set(k as usize);
             }
         }
-        nets.iter().any(|&n| {
-            self.net_bits(n)
-                .iter()
-                .zip(mask.iter())
-                .any(|(a, b)| a & b != 0)
-        })
+        nets.iter().any(|&n| self.bits.meets(n as usize, &mask))
     }
 }
 
 struct Scratch {
-    epoch: u32,
-    mark: Vec<u32>,
-    done: Vec<bool>,
-    has_x: Vec<bool>,
+    /// Visit marks of the cone walk (sized to the cone, not the design).
+    marks: marks::ConeMarks,
     /// Scheme automaton (transition table filled per thread).
     matcher: Matcher,
 }
 
-/// Destination clock set with effective edges: the key of a destination domain.
-type DomKey = Vec<(u32, bool)>;
 /// One synchronized path for divergence detection: (dest, dest loc, source domain, dest domain).
 type Receiver = (String, Loc, String, String);
 
@@ -506,9 +594,12 @@ struct DestOut {
     findings: Vec<Finding>,
     crossings: Vec<Crossing>,
     /// (source, dest-domain key, dest) for divergence detection.
-    reach: Vec<(String, DomKey, Receiver)>,
+    /// (source, destination cell, receiver) for divergence detection; the
+    /// cell stands for its clock set.
+    reach: Vec<(String, u32, Receiver)>,
     nodom_ports: Vec<String>,
-    bb_cells: Vec<String>,
+    /// Blackboxes (name, cell) feeding a data cone.
+    bb_cells: Vec<(String, u32)>,
     /// First synchronizer stage and the source domains it receives.
     first_stage: Option<(u32, Vec<String>)>,
     tail: Option<Tail>,
@@ -542,12 +633,9 @@ struct Cone {
 
 fn walk_cone(ctx: &Ctx, sc: &mut Scratch, roots: &[u32], dest_clocks: &[u32]) -> Cone {
     let sir = ctx.sir;
-    sc.epoch = sc.epoch.wrapping_add(1);
-    if sc.epoch == 0 {
-        sc.mark.iter_mut().for_each(|m| *m = 0);
-        sc.epoch = 1;
-    }
-    let ep = sc.epoch;
+    use marks::{DONE, HAS_X};
+    sc.marks.begin();
+    let mk = &mut sc.marks;
     let mut sources: BTreeMap<String, Source> = BTreeMap::new();
     let mut logic = false;
     let mut multi_x = false;
@@ -560,32 +648,26 @@ fn walk_cone(ctx: &Ctx, sc: &mut Scratch, roots: &[u32], dest_clocks: &[u32]) ->
             comb_inputs(sir, ctx.d, c, &mut ins);
             let nx = ins
                 .iter()
-                .filter(|&&i| {
-                    sc.mark[i as usize] == ep && sc.done[i as usize] && sc.has_x[i as usize]
-                })
+                .filter(|&&i| mk.get(i) == Some(DONE | HAS_X))
                 .count();
             let hx = nx > 0;
             multi_x |= nx >= 2;
-            sc.has_x[nu] = hx;
-            sc.done[nu] = true;
+            mk.set(n, if hx { DONE | HAS_X } else { DONE });
             let k = sir.cells[c as usize].kind;
             if hx && !matches!(k, CellKind::Comb(CombOp::Buf | CombOp::Inv)) {
                 logic = true;
             }
             continue;
         }
-        if sc.mark[nu] == ep {
+        if mk.get(n).is_some() {
             continue;
         }
-        sc.mark[nu] = ep;
-        sc.done[nu] = false;
-        sc.has_x[nu] = false;
         if ctx.d.consts[nu].is_some() {
-            sc.done[nu] = true;
+            mk.set(n, DONE);
             continue;
         }
         let Some(c) = sir.driver_cell(n) else {
-            sc.done[nu] = true;
+            mk.set(n, DONE);
             continue;
         };
         let is_comb = matches!(
@@ -594,22 +676,24 @@ fn walk_cone(ctx: &Ctx, sc: &mut Scratch, roots: &[u32], dest_clocks: &[u32]) ->
         );
         let is_static_net = ctx.d.static_nets.contains(nu);
         if is_comb && !is_static_net {
+            mk.set(n, 0);
             stack.push((n, true));
             comb_inputs(sir, ctx.d, c, &mut ins);
             for &i in ins.iter().rev() {
-                if sc.mark[i as usize] != ep {
+                if mk.get(i).is_none() {
                     stack.push((i, false));
                 }
             }
             continue;
         }
-        sc.done[nu] = true;
+        mk.set(n, DONE);
         let src = if is_comb {
             // static declared on a combinational net: treat the net as the source
             Some(Source {
                 name: sir.net_name(n).to_string(),
                 dom: SrcDom::Unknown(sir.net_name(n).to_string()),
                 static_decl: true,
+                cell: NONE,
             })
         } else {
             ctx.leaf_source(n)
@@ -623,7 +707,9 @@ fn walk_cone(ctx: &Ctx, sc: &mut Scratch, roots: &[u32], dest_clocks: &[u32]) ->
                 }
             };
             if crossing {
-                sc.has_x[nu] = !s.static_decl && ctx.relate(&s.dom, dest_clocks).0.is_some();
+                if !s.static_decl && ctx.relate(&s.dom, dest_clocks).0.is_some() {
+                    mk.set(n, DONE | HAS_X);
+                }
                 sources.entry(s.name.clone()).or_insert(s);
             }
         }
@@ -673,8 +759,8 @@ fn hold_control(sir: &Sir, d: &Domains, c: u32) -> Option<u32> {
     let s = sir.net_of(m, Role::Sel);
     let recirc = sir
         .cell_pins(m)
-        .filter(|&p| sir.pins[p].role() == Role::In)
-        .any(|p| through_bufs(sir, sir.pins[p].net) == q);
+        .filter(|&p| sir.pin(p).role() == Role::In)
+        .any(|p| through_bufs(sir, sir.pin_net(p)) == q);
     (recirc && s != NONE && d.consts[s as usize].is_none()).then_some(s)
 }
 
@@ -725,7 +811,7 @@ fn walk_chain(sir: &Sir, d: &Domains, first: u32, min: u32) -> Chain {
         let next: Vec<u32> = terms
             .iter()
             .filter(|&&lp| {
-                let p = &sir.pins[lp as usize];
+                let p = sir.pin(lp as usize);
                 p.role() == Role::D
                     && matches!(
                         sir.cells[sir.pin_cell(lp) as usize].kind,
@@ -944,7 +1030,7 @@ fn analyze_dest(ctx: &Ctx, sc: &mut Scratch, c: u32) -> DestOut {
         if let SrcDom::Unknown(b) = &s.dom
             && !s.static_decl
         {
-            out.bb_cells.push(b.clone());
+            out.bb_cells.push((b.clone(), s.cell));
         }
         let (a, i2) = ctx.relate(&s.dom, &dest_clocks);
         match a {
@@ -955,7 +1041,7 @@ fn analyze_dest(ctx: &Ctx, sc: &mut Scratch, c: u32) -> DestOut {
                     out.findings.push(Finding {
                         diag: Diag::info(
                             "CDC-Q01",
-                            cell.loc(),
+                            sir.cell_loc(c),
                             format!(
                                 "crossing from quasi-static '{}' to '{}' (user assumption)",
                                 s.name, dest
@@ -985,7 +1071,7 @@ fn analyze_dest(ctx: &Ctx, sc: &mut Scratch, c: u32) -> DestOut {
                 out.findings.push(Finding {
                     diag: Diag::info(
                         "CLK-I02",
-                        cell.loc(),
+                        sir.cell_loc(c),
                         format!(
                             "data path between synchronous clocks of different ratio: '{}' -> '{}'",
                             s.name, dest
@@ -1047,7 +1133,7 @@ fn analyze_dest(ctx: &Ctx, sc: &mut Scratch, c: u32) -> DestOut {
     let e = Emit {
         cell: c,
         dest: dest.clone(),
-        loc: cell.loc(),
+        loc: sir.cell_loc(c),
         objs,
         srcs,
         first_name: first.name.clone(),
@@ -1124,8 +1210,13 @@ fn analyze_dest(ctx: &Ctx, sc: &mut Scratch, c: u32) -> DestOut {
         for (s, _, _) in &crossing_srcs {
             out.reach.push((
                 s.name.clone(),
-                d.seq_clocks[c as usize].clone(),
-                (dest.clone(), cell.loc(), dom_label(d, &s.dom), ddom.clone()),
+                c,
+                (
+                    dest.clone(),
+                    sir.cell_loc(c),
+                    dom_label(d, &s.dom),
+                    ddom.clone(),
+                ),
             ));
         }
         out.first_stage = Some((c, sdoms.clone()));
@@ -1139,7 +1230,7 @@ fn analyze_dest(ctx: &Ctx, sc: &mut Scratch, c: u32) -> DestOut {
                 src: first.name.clone(),
                 dest: dest.clone(),
                 clean: rule == "CDC-S01" && !glitch && !m01 && crossing_srcs.len() == 1,
-                src_cell: sir.cell_by_name(&first.name),
+                src_cell: first.named_cell(sir),
             });
         }
     }
@@ -1167,7 +1258,24 @@ struct Pending {
 }
 
 /// One synchronized bit of a candidate bus: (index, source cell, source, dest).
-type BusBit = (i64, u32, String, String);
+/// (bit index, source cell, source name, destination name, destination cell).
+type BusBit = (i64, u32, Sym, Sym, u32);
+
+/// A [`Tail`] once merged: names interned.
+struct TailS {
+    cell: u32,
+    first: u32,
+    stages: u32,
+    rule: &'static str,
+    sdom: Sym,
+    src: Sym,
+    dest: Sym,
+    clean: bool,
+    src_cell: Option<u32>,
+}
+
+/// A [`Receiver`] once merged: (dest, loc, source domain, dest domain).
+type ReceiverS = (Sym, Loc, Sym, Sym);
 
 /// Last stage of a recognised synchronizer chain.
 #[derive(Clone)]
@@ -1189,7 +1297,7 @@ fn mcp_control(
     sir: &Sir,
     d: &Domains,
     ctl: u32,
-    dest_key: &DomKey,
+    dest_key: &[(u32, bool)],
     sync_first: &BTreeMap<u32, Vec<String>>,
     sdoms: &[String],
 ) -> Option<String> {
@@ -1308,8 +1416,8 @@ fn gray_coded(sir: &Sir, bits: &[(i64, u32)]) -> bool {
                     Some(x) if { sir.cells[x as usize].kind } == CellKind::Comb(CombOp::Xor) => {
                         break sir
                             .cell_pins(x)
-                            .filter(|&p| sir.pins[p].role() == Role::In)
-                            .map(|p| sir.pins[p].net)
+                            .filter(|&p| sir.pin(p).role() == Role::In)
+                            .map(|p| sir.pin_net(p))
                             .collect();
                     }
                     Some(x)
@@ -1352,54 +1460,69 @@ pub fn analyze(sir: &Sir, d: &Domains, threads: usize) -> CdcResult {
         sir,
         d,
         lay: Layout { nc: d.clocks.len() },
-        bits: Vec::new(),
-        words: 0,
+        bits: BitRows::default(),
     };
     ctx.phase1();
     let dests: Vec<u32> = sir.sequential_cells().collect();
-    let nn = sir.net_count();
     let ctx = &ctx;
-    let outs = par_map_with(
+    let mut res = CdcResult::default();
+    // names of the merged per-destination results, stored once
+    let mut nm = Interner::default();
+    // (source, destination clock set id) -> receivers
+    let mut reach: HashMap<(Sym, u32), Vec<ReceiverS>> = HashMap::new();
+    let mut nodom: BTreeSet<String> = BTreeSet::new();
+    let mut bbs: BTreeMap<String, u32> = BTreeMap::new();
+    let mut sync_first: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    let mut tails: Vec<TailS> = Vec::new();
+    let mut pending: Vec<Pending> = Vec::new();
+    let mut captures: Vec<u32> = Vec::new();
+    // each destination's results are merged in order as soon as they exist
+    par_map_sink(
         &dests,
         threads,
         || Scratch {
             matcher: Matcher::new(scheme::builtin()),
-            epoch: 0,
-            mark: vec![0; nn],
-            done: vec![false; nn],
-            has_x: vec![false; nn],
+            marks: marks::ConeMarks::new(),
         },
         // most destinations yield nothing: keep only a pointer for the rest
         |sc, &c| {
             let o = analyze_dest(ctx, sc, c);
             (!o.is_empty()).then(|| Box::new(o))
         },
+        |o| {
+            let Some(o) = o else { return };
+            let o = *o;
+            captures.extend(o.capture);
+            res.findings.extend(o.findings);
+            res.crossings.extend(o.crossings);
+            for (s, cell, r) in o.reach {
+                let key = (nm.intern(&s), d.seq_clocks.id(cell as usize));
+                let r = (nm.intern(&r.0), r.1, nm.intern(&r.2), nm.intern(&r.3));
+                reach.entry(key).or_default().push(r);
+            }
+            nodom.extend(o.nodom_ports);
+            for (b, c) in o.bb_cells {
+                bbs.entry(b).or_insert(c);
+            }
+            if let Some((c, v)) = o.first_stage {
+                sync_first.insert(c, v);
+            }
+            if let Some(t) = o.tail {
+                tails.push(TailS {
+                    cell: t.cell,
+                    first: t.first,
+                    stages: t.stages,
+                    rule: t.rule,
+                    sdom: nm.intern(&t.sdom),
+                    src: nm.intern(&t.src),
+                    dest: nm.intern(&t.dest),
+                    clean: t.clean,
+                    src_cell: t.src_cell,
+                });
+            }
+            pending.extend(o.pending);
+        },
     );
-
-    let mut res = CdcResult::default();
-    let mut reach: BTreeMap<(String, DomKey), Vec<Receiver>> = BTreeMap::new();
-    let mut nodom: BTreeSet<String> = BTreeSet::new();
-    let mut bbs: BTreeSet<String> = BTreeSet::new();
-    let mut sync_first: BTreeMap<u32, Vec<String>> = BTreeMap::new();
-    let mut tails: Vec<Tail> = Vec::new();
-    let mut pending: Vec<Pending> = Vec::new();
-    let mut captures: Vec<u32> = Vec::new();
-    for o in outs.into_iter().flatten() {
-        let o = *o;
-        captures.extend(o.capture);
-        res.findings.extend(o.findings);
-        res.crossings.extend(o.crossings);
-        for (s, k, r) in o.reach {
-            reach.entry((s, k)).or_default().push(r);
-        }
-        nodom.extend(o.nodom_ports);
-        bbs.extend(o.bb_cells);
-        if let Some((c, v)) = o.first_stage {
-            sync_first.insert(c, v);
-        }
-        tails.extend(o.tail);
-        pending.extend(o.pending);
-    }
 
     // data-hold (MCP / handshake) captures
     for p in pending {
@@ -1454,21 +1577,22 @@ pub fn analyze(sir: &Sir, d: &Domains, threads: usize) -> CdcResult {
     let mut buses: BTreeMap<(String, String, String), Vec<BusBit>> = BTreeMap::new();
     for t in tails.iter().filter(|t| t.clean) {
         let Some(sc) = t.src_cell else { continue };
-        let sb = base_name(&t.src);
-        if sb.len() == t.src.len() {
+        let src = nm.get(t.src);
+        let sb = base_name(src);
+        if sb.len() == src.len() {
             continue;
         }
-        let Ok(i) = t.src[sb.len() + 1..t.src.len() - 1].parse::<i64>() else {
+        let Ok(i) = src[sb.len() + 1..src.len() - 1].parse::<i64>() else {
             continue;
         };
         buses
             .entry((
                 sb.to_string(),
-                base_name(&t.dest).to_string(),
-                t.sdom.clone(),
+                base_name(nm.get(t.dest)).to_string(),
+                nm.get(t.sdom).to_string(),
             ))
             .or_default()
-            .push((i, sc, t.src.clone(), t.dest.clone()));
+            .push((i, sc, t.src, t.dest, t.first));
     }
     let mut gray_tail: BTreeMap<u32, String> = BTreeMap::new();
     for ((sb, db, sdom), mut v) in buses {
@@ -1478,10 +1602,8 @@ pub fn analyze(sir: &Sir, d: &Domains, threads: usize) -> CdcResult {
             continue;
         }
         let gray = gray_coded(sir, &bits);
-        let dloc = sir
-            .cell_by_name(&v[0].3)
-            .map(|c| sir.cells[c as usize].loc())
-            .unwrap_or_else(Loc::none);
+        // the destination name is that of the first stage
+        let dloc = sir.cell_loc(v[0].4);
         res.buses.push(Bus {
             source: sb.clone(),
             dest: db.clone(),
@@ -1500,10 +1622,7 @@ pub fn analyze(sir: &Sir, d: &Domains, threads: usize) -> CdcResult {
             }
         }
         let (g, _) = group_id(&sb, &db, &sdom, "", "CDC-S06");
-        let loc = sir
-            .cell_by_name(&v[0].3)
-            .map(|c| sir.cells[c as usize].loc())
-            .unwrap_or_else(Loc::none);
+        let loc = sir.cell_loc(v[0].4);
         res.findings.push(Finding {
             diag: Diag::info("CDC-S06", loc, format!("{}-bit bus '{sb}' is gray-coded at the source and synchronized bit-by-bit into '{db}'", v.len())).with_objects(vec![sb.clone(), db.clone()]),
             group: Some(g),
@@ -1513,7 +1632,7 @@ pub fn analyze(sir: &Sir, d: &Domains, threads: usize) -> CdcResult {
 
     // reconvergence of separately synchronized signals: σ of the taint
     // (synchronizer outputs reaching a data input through logic)
-    let tail_cells: BTreeMap<u32, &Tail> = tails.iter().map(|t| (t.cell, t)).collect();
+    let tail_cells: BTreeMap<u32, &TailS> = tails.iter().map(|t| (t.cell, t)).collect();
     for (c, ts) in reached {
         if ts.len() < 2 || tail_cells.contains_key(&c) || sync_first.contains_key(&c) {
             continue;
@@ -1531,7 +1650,7 @@ pub fn analyze(sir: &Sir, d: &Domains, threads: usize) -> CdcResult {
         let (g, _) = group_id(
             &objs[0],
             &dest,
-            &tail_cells[ts.iter().next().unwrap()].sdom,
+            nm.get(tail_cells[ts.iter().next().unwrap()].sdom),
             "",
             "CDC-R01",
         );
@@ -1543,13 +1662,31 @@ pub fn analyze(sir: &Sir, d: &Domains, threads: usize) -> CdcResult {
         );
         objs.push(dest);
         res.findings.push(Finding {
-            diag: Diag::warning("CDC-R01", sir.cells[c as usize].loc(), msg).with_objects(objs),
+            diag: Diag::warning("CDC-R01", sir.cell_loc(c), msg).with_objects(objs),
             group: Some(g),
             waiver: None,
         });
     }
 
-    for ((src, _), mut v) in reach {
+    // in the order of (source name, destination clock set), as before
+    let mut reach: Vec<((Sym, u32), Vec<ReceiverS>)> = reach.into_iter().collect();
+    let sets = d.seq_clocks.sets();
+    reach.sort_by(|a, b| {
+        (nm.get(a.0.0), &sets[a.0.1 as usize]).cmp(&(nm.get(b.0.0), &sets[b.0.1 as usize]))
+    });
+    for ((src, _), v) in reach {
+        let src = nm.get(src).to_string();
+        let mut v: Vec<Receiver> = v
+            .into_iter()
+            .map(|r| {
+                (
+                    nm.get(r.0).to_string(),
+                    r.1,
+                    nm.get(r.2).to_string(),
+                    nm.get(r.3).to_string(),
+                )
+            })
+            .collect();
         v.sort_by(|a, b| a.0.cmp(&b.0));
         v.dedup_by(|a, b| a.0 == b.0);
         if v.len() >= 2 {
@@ -1575,11 +1712,8 @@ pub fn analyze(sir: &Sir, d: &Domains, threads: usize) -> CdcResult {
             waiver: None,
         });
     }
-    for b in bbs {
-        let loc = sir
-            .cell_by_name(&b)
-            .map(|c| sir.cells[c as usize].loc())
-            .unwrap_or_else(Loc::none);
+    for (b, c) in bbs {
+        let loc = sir.cell_loc(c);
         res.findings.push(Finding {
             diag: Diag::warning(
                 "NET-W04",

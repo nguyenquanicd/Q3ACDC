@@ -22,6 +22,12 @@ impl UnionFind {
         self.parent.is_empty()
     }
 
+    /// Room for `n` more elements, exactly.
+    pub fn reserve_exact(&mut self, n: usize) {
+        self.parent.reserve_exact(n);
+        self.size.reserve_exact(n);
+    }
+
     pub fn add(&mut self) -> u32 {
         let id = self.parent.len() as u32;
         self.parent.push(id);

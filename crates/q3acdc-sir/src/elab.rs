@@ -11,7 +11,7 @@ use q3acdc_netlist::{
     primitive,
 };
 use q3acdc_sdc::SyncCellDecl;
-use q3acdc_text::{Diag, Loc, PackedLoc};
+use q3acdc_text::{Diag, Loc, LocTable};
 
 pub struct ElabInput<'a> {
     pub files: &'a [SourceFile],
@@ -94,10 +94,103 @@ struct Sym {
 struct Syms {
     map: HashMap<q3acdc_text::IStr, u32>,
     v: Vec<Sym>,
-    /// For a streamed top module, whose references carry name ids: per id,
-    /// `NONE` until first used, then the symbol's index in `v`, or
-    /// `IMPLICIT | net` for an implicit net (kept out of `map` and `v`).
+    /// For a streamed top module, whose references carry name ids local to
+    /// each batch: per id, `NONE` until first used in the batch, then the
+    /// symbol's index in `v`, or `IMPLICIT | net` for an implicit net.
     by_id: Option<Vec<u32>>,
+    /// Implicit nets of a streamed top module (kept out of `map` and `v`).
+    implicit: NetIndex,
+}
+
+/// The distinct pin layouts (cell type and pin tags), numbered in order of
+/// first use.
+#[derive(Default)]
+struct Layouts {
+    list: Vec<PinLayout>,
+    /// Hash of (type, tags) -> layouts with that hash.
+    ids: HashMap<u64, Vec<u32>>,
+}
+
+impl Layouts {
+    fn intern(&mut self, ty: u32, tags: &[u32]) -> u32 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (ty, tags).hash(&mut h);
+        let v = self.ids.entry(h.finish()).or_default();
+        for &id in v.iter() {
+            let l = &self.list[id as usize];
+            if l.ty.raw() == ty && *l.tags == *tags {
+                return id;
+            }
+        }
+        let id = self.list.len() as u32;
+        assert!(id < 1 << 31, "too many pin layouts");
+        self.list.push(PinLayout {
+            ty: crate::names::Sym::from_raw(ty),
+            tags: tags.into(),
+        });
+        v.push(id);
+        id
+    }
+}
+
+/// Raw nets by name, for the implicit nets of a streamed top: an open
+/// addressing table of net ids whose keys are the nets' own raw names, so
+/// no name is stored twice.
+#[derive(Default)]
+struct NetIndex {
+    /// A power of two, at most half full; `NONE` when empty.
+    slots: Vec<u32>,
+    len: usize,
+}
+
+impl NetIndex {
+    fn with_capacity(n: usize) -> NetIndex {
+        NetIndex {
+            slots: vec![NONE; (n * 2).next_power_of_two().max(16)],
+            len: 0,
+        }
+    }
+
+    fn find(&self, names: &Names, key: &str) -> Option<u32> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let mut i = q3acdc_base::intern::hash_name(key) as usize & mask;
+        loop {
+            let n = self.slots[i];
+            if n == NONE {
+                return None;
+            }
+            if names.get(n) == key {
+                return Some(n);
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    /// Add net `n` (absent), keyed by its raw name.
+    fn insert(&mut self, names: &Names, n: u32) {
+        if (self.len + 1) * 2 > self.slots.len() {
+            let cap = (self.slots.len() * 2).max(16);
+            let old = std::mem::replace(&mut self.slots, vec![NONE; cap]);
+            for m in old.into_iter().filter(|&m| m != NONE) {
+                self.place(names, m);
+            }
+        }
+        self.place(names, n);
+        self.len += 1;
+    }
+
+    fn place(&mut self, names: &Names, n: u32) {
+        let mask = self.slots.len() - 1;
+        let mut i = q3acdc_base::intern::hash_name(names.get(n)) as usize & mask;
+        while self.slots[i] != NONE {
+            i = (i + 1) & mask;
+        }
+        self.slots[i] = n;
+    }
 }
 
 /// Marks an implicit net in `Syms::by_id`.
@@ -111,6 +204,7 @@ impl Syms {
             map,
             v: Vec::with_capacity(n),
             by_id: None,
+            implicit: NetIndex::default(),
         }
     }
     fn get(&self, name: &str) -> Option<&Sym> {
@@ -141,12 +235,17 @@ struct B<'a> {
     raw_names: Names,
     /// SDC form of a raw net name, only where it differs from the internal name.
     raw_sdc: HashMap<u32, String>,
-    raw_loc: Vec<PackedLoc>,
+    raw_loc: LocTable,
     cells: Vec<Cell>,
+    cell_locs: LocTable,
     cell_names: Names,
     syms: Interner,
-    /// Pins, on raw net ids until `finish`.
-    pins: Vec<Pin>,
+    /// The net of each pin (raw net ids until `finish`); names and roles
+    /// are in the cells' layouts.
+    pin_nets: Vec<u32>,
+    layouts: Layouts,
+    /// Reused list of a cell's pin tags.
+    tag_buf: Vec<u32>,
     ports: Vec<(String, u32, u32)>,
     inst_pins: Vec<(String, Option<String>, u32)>,
     /// Every instance, as a set bit over `cell_names` indexes (an instance
@@ -288,11 +387,14 @@ fn elaborate_with<'a>(
         uf: UnionFind::new(0),
         raw_names: Names::default(),
         raw_sdc: HashMap::default(),
-        raw_loc: Vec::new(),
+        raw_loc: LocTable::default(),
         cells: Vec::new(),
+        cell_locs: LocTable::default(),
         cell_names: Names::default(),
         syms: Interner::default(),
-        pins: Vec::new(),
+        pin_nets: Vec::new(),
+        layouts: Layouts::default(),
+        tag_buf: Vec::new(),
         ports: Vec::new(),
         inst_pins: Vec::new(),
         instances: Vec::new(),
@@ -353,7 +455,7 @@ impl<'a> B<'a> {
         if let Some(s) = sdc {
             self.raw_sdc.insert(id, s);
         }
-        self.raw_loc.push(PackedLoc::new(*loc));
+        self.raw_loc.push(*loc);
         id
     }
 
@@ -365,7 +467,7 @@ impl<'a> B<'a> {
         if pi != ps {
             self.raw_sdc.insert(id, cat(ps, name));
         }
-        self.raw_loc.push(PackedLoc::new(*loc));
+        self.raw_loc.push(*loc);
         id
     }
 
@@ -375,7 +477,7 @@ impl<'a> B<'a> {
         if sdc != int {
             self.raw_sdc.insert(id, sdc);
         }
-        self.raw_loc.push(PackedLoc::new(*loc));
+        self.raw_loc.push(*loc);
         id
     }
 
@@ -421,7 +523,8 @@ impl<'a> B<'a> {
     ) -> u32 {
         let type_name = self.syms.intern(&type_name.into());
         let id = self.cells.len() as u32;
-        let start = self.pins.len() as u32;
+        let start = self.pin_nets.len() as u32;
+        self.tag_buf.clear();
         for (role, pname, net) in pins {
             let name = self.syms.intern(&pname.into());
             if name.raw() >= crate::model::MAX_SYMS {
@@ -437,8 +540,10 @@ impl<'a> B<'a> {
                 }
                 continue;
             }
-            self.pins.push(Pin::new(role, name, net));
+            self.tag_buf.push(Pin::new(role, name, net).tag);
+            self.pin_nets.push(net);
         }
+        let lay = self.layouts.intern(type_name.raw(), &self.tag_buf);
         // a leaf instance's cell reuses the name the instance just stored
         let last = self.cell_names.len().checked_sub(1);
         let name = match last {
@@ -448,10 +553,10 @@ impl<'a> B<'a> {
         self.cells.push(Cell {
             kind,
             name,
-            ty: Cell::pack_type(type_name, internal),
-            at: loc.into(),
+            lay: lay | (u32::from(internal) << 31),
             pin_start: start,
         });
+        self.cell_locs.push(loc);
         id
     }
 
@@ -655,10 +760,26 @@ impl<'a> B<'a> {
             }
             Some(TopSrc::Stream(next, n)) => {
                 // (about one distinct name per instance in a gate netlist)
-                syms.by_id = Some(Vec::with_capacity(n));
+                syms.by_id = Some(Vec::new());
+                syms.implicit = NetIndex::with_capacity(n);
+                let base = self.sizes();
+                let mut done = 0usize;
+                let mut reserved = false;
                 while let Some(batch) = next() {
+                    done += batch.len();
+                    // name ids start again in every batch
+                    if let Some(by_id) = &mut syms.by_id {
+                        by_id.clear();
+                    }
                     for inst in batch {
                         self.instance(&inst, &mut syms, pi, ps);
+                    }
+                    // after the first window, size the big lists for the
+                    // whole top once: growing by doubling would hold up to
+                    // three times a list while it is copied
+                    if !reserved && done > 0 && done < n {
+                        reserved = true;
+                        self.reserve_for(base, n as f64 / done as f64);
                     }
                 }
             }
@@ -676,6 +797,37 @@ impl<'a> B<'a> {
         }
     }
 
+    /// Lengths of the lists that grow with the design.
+    fn sizes(&self) -> [usize; 6] {
+        [
+            self.cells.len(),
+            self.pin_nets.len(),
+            self.uf.len(),
+            self.raw_names.byte_len(),
+            self.cell_names.len(),
+            self.cell_names.byte_len(),
+        ]
+    }
+
+    /// Reserve the growing lists for `scale` times what they gained since
+    /// `base` (plus 2%), assuming the rest of the input looks the same.
+    /// Name bytes get 15%: generated names grow longer through a netlist
+    /// (more digits), and a list that runs out doubles.
+    fn reserve_for(&mut self, base: [usize; 6], scale: f64) {
+        let now = self.sizes();
+        let grow =
+            |i: usize, m: f64| (((now[i] - base[i]) as f64 * (scale * m - 1.0)).max(0.0)) as usize;
+        let more = |i: usize| grow(i, if i == 3 || i == 5 { 1.15 } else { 1.02 });
+        self.cells.reserve_exact(more(0));
+        self.pin_nets.reserve_exact(more(1));
+        self.uf.reserve_exact(more(2));
+        self.raw_loc.reserve_exact(more(2));
+        self.cell_locs.reserve_exact(more(0));
+        self.raw_names.reserve_exact(more(2), more(3));
+        self.cell_names.reserve_exact(more(4), more(5));
+        self.instances.reserve_exact(more(4).div_ceil(64));
+    }
+
     fn resolve(&mut self, e: &Expr, syms: &mut Syms, pi: &str, ps: &str) -> Option<Small<Bit>> {
         match e {
             Expr::Ref { name, sel, loc, id } => {
@@ -690,17 +842,26 @@ impl<'a> B<'a> {
                     let mut ent = by_id[i];
                     if ent == NONE {
                         // first use: a declared name, or an implicit net
+                        let key = if pi.is_empty() {
+                            std::borrow::Cow::Borrowed(name.as_str())
+                        } else {
+                            std::borrow::Cow::Owned(cat(pi, name))
+                        };
                         ent = match syms.map.get(name.as_str()) {
                             Some(&k) => k,
-                            None if matches!(sel, Sel::None) => {
-                                let n = self.new_net_cat(pi, ps, name, loc);
-                                assert!(n < IMPLICIT, "too many nets");
-                                IMPLICIT | n
-                            }
-                            None => {
-                                self.err("NET-E01", loc, format!("'{name}' is not declared"));
-                                return None;
-                            }
+                            None => match syms.implicit.find(&self.raw_names, &key) {
+                                Some(n) => IMPLICIT | n,
+                                None if matches!(sel, Sel::None) => {
+                                    let n = self.new_net_cat(pi, ps, name, loc);
+                                    assert!(n < IMPLICIT, "too many nets");
+                                    syms.implicit.insert(&self.raw_names, n);
+                                    IMPLICIT | n
+                                }
+                                None => {
+                                    self.err("NET-E01", loc, format!("'{name}' is not declared"));
+                                    return None;
+                                }
+                            },
                         };
                         if let Some(by_id) = &mut syms.by_id {
                             by_id[i] = ent;
@@ -1121,7 +1282,7 @@ impl<'a> B<'a> {
                             .find(|(m, p, _)| m == ty && p == pin)
                             .map(|x| x.2);
                         if dir.is_some() {
-                            self.fixed_pins.insert(self.pins.len() + pins.len());
+                            self.fixed_pins.insert(self.pin_nets.len() + pins.len());
                         }
                         let role = if dir == Some(true) {
                             Role::BbOut
@@ -1727,41 +1888,69 @@ impl<'a> B<'a> {
 
     fn finish(&mut self) -> Sir {
         let raw_n = self.uf.len();
-        // resolve blackbox pin roles: output when no other driver on its (raw-root) net
-        let mut other_drivers: HashMap<u32, u32> = HashMap::default();
-        for p in &self.pins {
-            if p.net != NONE && p.role().is_driver() {
-                *other_drivers.entry(self.uf.find(p.net)).or_insert(0) += 1;
-            }
-        }
-        for i in 0..self.pins.len() {
-            if self.pins[i].role() == Role::BbIn
-                && self.pins[i].net != NONE
-                && !self.fixed_pins.contains(&i)
-            {
-                let r = self.uf.find(self.pins[i].net);
-                if let std::collections::hash_map::Entry::Vacant(e) = other_drivers.entry(r) {
-                    self.pins[i].set_role(Role::BbOut);
-                    e.insert(1);
-                }
-            }
-        }
+        // resolve blackbox pin roles: output when no other driver on its
+        // (raw-root) net. Only the nets of open blackbox pins are counted.
+        self.resolve_bb_roles();
         // dense canonical ids in order of first raw appearance (deterministic)
         let mut canon = vec![NONE; raw_n];
-        let mut root_id = vec![NONE; raw_n];
-        let mut locs: Vec<PackedLoc> = Vec::new();
-        for raw in 0..raw_n as u32 {
-            let r = self.uf.find(raw) as usize;
-            if root_id[r] == NONE {
-                root_id[r] = locs.len() as u32;
-                locs.push(self.raw_loc[raw as usize]);
+        let mut ncanon = 0usize;
+        {
+            // root -> canonical id (freed once `canon` is built)
+            let mut root_id = vec![NONE; raw_n];
+            for raw in 0..raw_n as u32 {
+                let r = self.uf.find(raw) as usize;
+                if root_id[r] == NONE {
+                    root_id[r] = ncanon as u32;
+                    ncanon += 1;
+                }
+                canon[raw as usize] = root_id[r];
             }
-            canon[raw as usize] = root_id[r];
         }
+        self.uf = UnionFind::new(0);
+        let raw_names = std::mem::take(&mut self.raw_names);
+        let mut raw_sdc = std::mem::take(&mut self.raw_sdc);
+        let mut sir = Sir {
+            top: self.inp.top.to_string(),
+            ..Default::default()
+        };
+        if ncanon == raw_n {
+            // no two raw nets were joined (the usual gate netlist): canonical
+            // ids are the raw ids, so the raw names and locations are the
+            // final ones and move over without a copy
+            sir.net_names = raw_names;
+            sir.net_locs = std::mem::take(&mut self.raw_loc);
+            sir.net_locs.shrink_to_fit();
+            for (raw, s) in raw_sdc.drain() {
+                sir.sdc_nets.insert(sir.net_names.get(raw).to_string(), s);
+            }
+        } else {
+            self.finish_names(&canon, ncanon, raw_names, &mut raw_sdc, &mut sir);
+        }
+        self.finish_rest(canon, sir)
+    }
+
+    /// Canonical net names (primary and aliases) and locations when raw nets
+    /// were joined.
+    fn finish_names(
+        &mut self,
+        canon: &[u32],
+        ncanon: usize,
+        raw_names: Names,
+        raw_sdc: &mut HashMap<u32, String>,
+        sir: &mut Sir,
+    ) {
+        let raw_n = canon.len();
+        let mut locs = LocTable::default();
+        locs.reserve_exact(ncanon);
+        for (raw, &c) in canon.iter().enumerate() {
+            if c as usize == locs.len() {
+                locs.push(self.raw_loc.get(raw));
+            }
+        }
+        self.raw_loc = LocTable::default();
         // group the raw names of each canonical net, in raw order (counting sort)
-        let ncanon = locs.len();
         let mut off = vec![0u32; ncanon + 1];
-        for &c in &canon {
+        for &c in canon {
             off[c as usize + 1] += 1;
         }
         for i in 0..ncanon {
@@ -1773,13 +1962,8 @@ impl<'a> B<'a> {
             order[fill[c as usize] as usize] = raw as u32;
             fill[c as usize] += 1;
         }
-        let raw_names = std::mem::take(&mut self.raw_names);
-        let mut raw_sdc = std::mem::take(&mut self.raw_sdc);
+        drop(fill);
         let depth = |s: &str| s.matches('.').count();
-        let mut sir = Sir {
-            top: self.inp.top.to_string(),
-            ..Default::default()
-        };
         for id in 0..ncanon {
             let group = &order[off[id] as usize..off[id + 1] as usize];
             if let [raw] = group {
@@ -1819,55 +2003,89 @@ impl<'a> B<'a> {
         }
         drop(raw_names);
         sir.net_locs = locs;
+    }
+
+    /// Pins of cell `c` (during elaboration).
+    fn pin_range(&self, c: usize) -> std::ops::Range<usize> {
+        let end = self
+            .cells
+            .get(c + 1)
+            .map_or(self.pin_nets.len(), |n| n.pin_start as usize);
+        self.cells[c].pin_start as usize..end
+    }
+
+    /// A blackbox pin of undeclared direction becomes an output when nothing
+    /// else drives its (raw-root) net; the first such pin of a net wins.
+    fn resolve_bb_roles(&mut self) {
+        let open = |i: usize, tag: u32, net: u32| {
+            (Pin { tag, net }).role() == Role::BbIn && net != NONE && !self.fixed_pins.contains(&i)
+        };
+        let mut other_drivers: HashMap<u32, u32> = HashMap::default();
+        for c in 0..self.cells.len() {
+            let r = self.pin_range(c);
+            let lay = &self.layouts.list[self.cells[c].layout()];
+            for (i, &tag) in r.zip(lay.tags.iter()) {
+                if open(i, tag, self.pin_nets[i]) {
+                    other_drivers.insert(self.uf.find(self.pin_nets[i]), 0);
+                }
+            }
+        }
+        if other_drivers.is_empty() {
+            return;
+        }
+        for c in 0..self.cells.len() {
+            let r = self.pin_range(c);
+            let lay = &self.layouts.list[self.cells[c].layout()];
+            for (i, &tag) in r.zip(lay.tags.iter()) {
+                let net = self.pin_nets[i];
+                if net != NONE
+                    && (Pin { tag, net }).role().is_driver()
+                    && let Some(k) = other_drivers.get_mut(&self.uf.find(net))
+                {
+                    *k += 1;
+                }
+            }
+        }
+        let mut tags: Vec<u32> = Vec::new();
+        for c in 0..self.cells.len() {
+            let r = self.pin_range(c);
+            let lay = &self.layouts.list[self.cells[c].layout()];
+            let ty = lay.ty.raw();
+            tags.clear();
+            tags.extend_from_slice(&lay.tags);
+            let mut changed = false;
+            for (k, i) in r.enumerate() {
+                let net = self.pin_nets[i];
+                if open(i, tags[k], net) {
+                    let n = other_drivers
+                        .get_mut(&self.uf.find(net))
+                        .expect("counted above");
+                    if *n == 0 {
+                        let mut p = Pin { tag: tags[k], net };
+                        p.set_role(Role::BbOut);
+                        tags[k] = p.tag;
+                        *n = 1;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                let id = self.layouts.intern(ty, &tags);
+                let internal = self.cells[c].lay >> 31;
+                self.cells[c].lay = id | (internal << 31);
+            }
+        }
+    }
+
+    fn finish_rest(&mut self, canon: Vec<u32>, mut sir: Sir) -> Sir {
         let nn = sir.net_count();
         // raw net ids -> canonical, in place
-        sir.pins = std::mem::take(&mut self.pins);
-        for p in &mut sir.pins {
-            if p.net != NONE {
-                p.net = canon[p.net as usize];
+        let mut pin_nets = std::mem::take(&mut self.pin_nets);
+        for n in &mut pin_nets {
+            if *n != NONE {
+                *n = canon[*n as usize];
             }
         }
-        sir.cells = std::mem::take(&mut self.cells);
-        sir.cell_names = std::mem::take(&mut self.cell_names);
-        // the lists grew by doubling: give back the unused tail
-        sir.pins.shrink_to_fit();
-        sir.cells.shrink_to_fit();
-        sir.cell_names.shrink_to_fit();
-        sir.net_names.shrink_to_fit();
-        sir.net_alias_names.shrink_to_fit();
-        sir.alias_ends.shrink_to_fit();
-        sir.syms = std::mem::take(&mut self.syms);
-        sir.net_driver = vec![NONE; nn];
-        sir.net_multi = vec![0; nn.div_ceil(64)];
-        let mut load_cnt = vec![0u32; nn + 1];
-        for (i, p) in sir.pins.iter().enumerate() {
-            if p.net == NONE {
-                continue;
-            }
-            if p.role().is_driver() {
-                if sir.net_driver[p.net as usize] == NONE {
-                    sir.net_driver[p.net as usize] = i as u32;
-                } else {
-                    let n = p.net;
-                    sir.net_multi[(n >> 6) as usize] |= 1 << (n & 63);
-                }
-            } else {
-                load_cnt[p.net as usize + 1] += 1;
-            }
-        }
-        for i in 0..nn {
-            load_cnt[i + 1] += load_cnt[i];
-        }
-        let mut fill = load_cnt.clone();
-        let mut load_pins = vec![0u32; load_cnt[nn] as usize];
-        for (i, p) in sir.pins.iter().enumerate() {
-            if p.net != NONE && !p.role().is_driver() {
-                load_pins[fill[p.net as usize] as usize] = i as u32;
-                fill[p.net as usize] += 1;
-            }
-        }
-        sir.load_off = load_cnt;
-        sir.load_pins = load_pins;
         sir.ports = self
             .ports
             .drain(..)
@@ -1880,6 +2098,66 @@ impl<'a> B<'a> {
             }
             sir.inst_pin_net.insert(int, canon[net as usize]);
         }
+        drop(canon);
+        sir.cells = std::mem::take(&mut self.cells);
+        sir.cell_locs = std::mem::take(&mut self.cell_locs);
+        sir.cell_locs.shrink_to_fit();
+        sir.cell_names = std::mem::take(&mut self.cell_names);
+        // the lists grew by doubling: give back the unused tail
+        sir.cells.shrink_to_fit();
+        sir.cell_names.shrink_to_fit();
+        sir.net_names.shrink_to_fit();
+        sir.net_alias_names.shrink_to_fit();
+        sir.alias_ends.shrink_to_fit();
+        sir.syms = std::mem::take(&mut self.syms);
+        sir.pin_nets = pin_nets;
+        sir.layouts = std::mem::take(&mut self.layouts.list);
+        sir.layouts.shrink_to_fit();
+        let mut net_driver = vec![NONE; nn];
+        let mut net_multi = vec![0u64; nn.div_ceil(64)];
+        let mut off = vec![0u32; nn + 1];
+        for c in 0..sir.cells.len() as u32 {
+            for (i, p) in sir.pins_of(c) {
+                if p.net == NONE {
+                    continue;
+                }
+                if p.role().is_driver() {
+                    if net_driver[p.net as usize] == NONE {
+                        net_driver[p.net as usize] = i as u32;
+                    } else {
+                        let n = p.net;
+                        net_multi[(n >> 6) as usize] |= 1 << (n & 63);
+                    }
+                } else {
+                    off[p.net as usize + 1] += 1;
+                }
+            }
+        }
+        sir.net_driver = net_driver;
+        sir.net_multi = net_multi;
+        for i in 0..nn {
+            off[i + 1] += off[i];
+        }
+        // fill each net's loads from its end, last pin first: pins end up in
+        // ascending order and `off[n + 1]` becomes the start of net n, with
+        // no second offset array
+        let total = off[nn];
+        let mut load_pins = vec![0u32; total as usize];
+        for c in (0..sir.cells.len() as u32).rev() {
+            let r = sir.cell_pins(c);
+            let tags = sir.cell_tags(c);
+            for (i, &tag) in r.zip(tags.iter()).rev() {
+                let net = sir.pin_nets[i];
+                if net != NONE && !(Pin { tag, net }).role().is_driver() {
+                    off[net as usize + 1] -= 1;
+                    load_pins[off[net as usize + 1] as usize] = i as u32;
+                }
+            }
+        }
+        off.remove(0);
+        off.push(total);
+        sir.load_off = off;
+        sir.load_pins = load_pins;
         sir.instance_bits = std::mem::take(&mut self.instances);
         sir.instance_bits.shrink_to_fit();
         sir.index_pins();

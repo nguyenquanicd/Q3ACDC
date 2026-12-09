@@ -485,22 +485,55 @@ pub struct ReportData<'a> {
     pub waivers: &'a [q3acdc_sdc::Waiver],
 }
 
-fn finding_key(f: &Finding) -> (String, String, Vec<String>, String, String) {
+/// Sort key of a finding: rule, group, objects, location, message. The
+/// group orders as its fixed-width hex (`None` first, as the empty string);
+/// only the location is built as text.
+type FindingKey<'a> = (
+    &'static str,
+    Option<Fingerprint>,
+    &'a [String],
+    String,
+    &'a str,
+);
+
+fn finding_key(f: &Finding) -> FindingKey<'_> {
     (
-        f.diag.rule.to_string(),
-        f.group.map(|g| g.to_hex()).unwrap_or_default(),
-        f.diag.objects.clone(),
+        f.diag.rule,
+        f.group,
+        &f.diag.objects,
         f.diag.loc.to_string(),
-        f.diag.message.clone(),
+        &f.diag.message,
     )
 }
 
-pub fn sorted_findings(fs: &[Finding]) -> Vec<Finding> {
-    // each key is built once (it allocates); the sort is stable, as before
-    let mut keyed: Vec<_> = fs.iter().map(|f| (finding_key(f), f)).collect();
-    keyed.sort_by(|a, b| a.0.cmp(&b.0));
-    keyed.dedup_by(|a, b| a.0 == b.0);
-    keyed.into_iter().map(|(_, f)| f.clone()).collect()
+/// Findings in report order, duplicates removed. Borrowed when they are
+/// already in that order (the usual case: `sort_findings` ran before).
+pub fn sorted_findings(fs: &[Finding]) -> std::borrow::Cow<'_, [Finding]> {
+    let keys: Vec<FindingKey> = fs.iter().map(finding_key).collect();
+    if keys.windows(2).all(|w| w[0] < w[1]) {
+        return std::borrow::Cow::Borrowed(fs);
+    }
+    std::borrow::Cow::Owned(order(&keys).into_iter().map(|i| fs[i].clone()).collect())
+}
+
+/// [`sorted_findings`] of an owned list, without copying the findings.
+pub fn sort_findings(fs: Vec<Finding>) -> Vec<Finding> {
+    let idx = {
+        let keys: Vec<FindingKey> = fs.iter().map(finding_key).collect();
+        order(&keys)
+    };
+    let mut slots: Vec<Option<Finding>> = fs.into_iter().map(Some).collect();
+    idx.into_iter()
+        .map(|i| slots[i].take().expect("each index once"))
+        .collect()
+}
+
+/// Indices in key order (stable), the first of equal keys kept.
+fn order(keys: &[FindingKey]) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..keys.len()).collect();
+    idx.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
+    idx.dedup_by(|a, b| keys[*a] == keys[*b]);
+    idx
 }
 
 pub fn severity_counts(fs: &[Finding]) -> (usize, usize, usize) {

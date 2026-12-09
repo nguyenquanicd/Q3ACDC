@@ -1,6 +1,8 @@
 # Q3ACDC — Báo cáo % hoàn thành theo mốc
 
-Cập nhật: 2026-12-08. Mốc lấy từ lộ trình `Q3ACDC_BRAINSTORM.md` §7.
+Cập nhật: 2026-12-09. Mốc lấy từ lộ trình `Q3ACDC_BRAINSTORM.md` §7.
+
+**Phạm vi (từ 2026-12-09):** chỉ Windows và Linux; bỏ macOS và bỏ chạy 100M cell. Hạng mục scale của P4 tính theo 10M cell.
 
 **Cách tính:** mỗi hạng mục trong cột "Nội dung" của một mốc được tính 1 điểm. Xong = 1, xong một phần = 0,5, chưa làm = 0. % của mốc = tổng điểm / số hạng mục. % tổng = trung bình 5 mốc. Tiêu chí xong của mốc được ghi riêng ở cột cuối.
 
@@ -12,8 +14,8 @@ Cập nhật: 2026-12-08. Mốc lấy từ lộ trình `Q3ACDC_BRAINSTORM.md` §
 | **P1** | **100%** | Có (mutant 100%, metamorphic ổn định; GUI GPUI chạy được: crossing browser, source view, clock map) | — |
 | **P2** | **100%** | Có (mọi `SAFE_COMB` kiểm lại được bằng DRAT) | — |
 | **P3** | **100%** | Có (phân tích tăng dần có; witness xem được trong GUI GPUI) | — (IP-XACT dùng namespace tạm đến khi Accellera công bố XSD) |
-| **P4** | **67%** | Chưa (mới đo trên Windows) | 100M cell; chạy CI/ký/notarize trên 3 OS |
-| **Tổng** | **93%** | | |
+| **P4** | **83%** | Chưa (ký số và CI chưa chạy) | Ký số Windows, CI |
+| **Tổng** | **97%** | | |
 
 ## Chi tiết từng mốc
 
@@ -46,20 +48,19 @@ SAT CDCL + DRAT + `q3acdc-check`; RDC; MTBF; mở rộng SystemVerilog.
 | GUI: schematic cone, waveform witness, waiver editor | 1 | Có trong `q3acdc-gui`: schematic cone tô màu taint, waveform của counterexample F02, waiver editor (gõ lý do, kiểm tra hợp lệ, xem trước số finding bị waive, ghi vào file `--waivers`). Thêm tab Templates hiển thị chứng thư |
 | Phân tích tăng dần (tiêu chí) | 1 | `--cache` |
 
-### P4 — 67% (2 / 3)
+### P4 — 83% (2,5 / 3)
 | Hạng mục | Điểm | Ghi chú |
 |---|---|---|
 | Song song | 1 | Report giống nhau từng byte với 1/4/8 luồng |
-| Scale 10–100M cell | 0,5 | 10M: 37–45 s, 2,8 GB. 100M cần máy ≈ 27 GB RAM |
-| Đóng gói đủ Windows/Linux/macOS (ký, notarize, installer) | 0,5 | Gói + installer xong, workflow ký/notarize sẵn sàng; mới chạy thật trên Windows; cần chứng thư số và git remote |
+| Scale 10M cell | 1 | 10M: khoảng 30 s, đỉnh 1,13 GB (trước là 2,79 GB, giảm 59%); report 1 và 4 luồng giống nhau từng byte, kết quả bằng oracle |
+| Đóng gói Windows/Linux (ký số, installer) | 0,5 | Gói + installer xong và đã chạy thật trên Windows và Linux x86-64 (WSL2 Ubuntu 24.04): build, toàn bộ test, report 1M/2M/10M giống nhau từng byte giữa hai OS, cài/gỡ bằng installer. Workflow ký số sẵn sàng. Còn ký số Windows và CI: cần chứng thư số và git remote |
 
 ## Việc cần chủ dự án
 
 | Việc | Mở khóa |
 |---|---|
 | XSD IP-XACT của Accellera CDC 1.0 khi được công bố (namespace `accellera-cdc`) | Thay namespace tạm của `q3acdc ipxact` (không đổi điểm) |
-| Chứng thư ký Windows/macOS + git remote | P4 ký, notarize, CI 3 OS |
-| Máy ≈ 27 GB RAM | P4 100M cell |
+| Chứng thư ký số Windows + git remote | P4 ký số, CI |
 
 Mọi hạng mục còn lại đều cần chủ dự án (bảng trên).
 
@@ -67,6 +68,11 @@ Mọi hạng mục còn lại đều cần chủ dự án (bảng trên).
 
 | Ngày | Tổng | P0 | P1 | P2 | P3 | P4 | Thay đổi chính |
 |---|---|---|---|---|---|---|---|
+| 2026-12-09 (5) | 97% | 100% | 100% | 100% | 100% | 83% | Thu hẹp phạm vi: bỏ macOS (đóng gói, ký, notarize, CI) và bỏ chạy 100M. Scale tính theo 10M (đạt) |
+| 2026-12-09 (4) | 93% | 100% | 100% | 100% | 100% | 67% | Chạy thật trên Linux (WSL2 Ubuntu 24.04): build, test, report giống bản Windows từng byte, gói và installer. Điểm không đổi vì còn macOS và ký số |
+| 2026-12-09 (3) | 93% | 100% | 100% | 100% | 100% | 67% | Elaborator ghi pin dạng net id ngay khi dựng: đỉnh pha elaborate 10M 0,99 → 0,87 GB. Đỉnh toàn chương trình vẫn 1,13 GB (pha CDC) |
+| 2026-12-09 (2) | 93% | 100% | 100% | 100% | 100% | 67% | Giảm bộ nhớ vòng 2: đỉnh 10M 1,48 → 1,13 GB (tổng −59% so với 2,79 GB). Bỏ chỉ mục tên ngầm trong CDC, bỏ bảng tên toàn cục của parser, không sao chép finding. Ghi report 10M: 9–19 s → 4,6 s |
+| 2026-12-09 | 93% | 100% | 100% | 100% | 100% | 67% | Giảm bộ nhớ cho 100M cell (6 bước): đỉnh 10M 2,79 → 1,48 GB, S-IR 103 → 76,8 B/cell, report giống từng byte. Fingerprint đầu vào đổi giá trị một lần (cache cũ miss) |
 | 2026-12-08 (8) | 93% | 100% | 100% | 100% | 100% | 67% | IP-XACT §7 (bản nháp, namespace tạm); SVA chạy trên Verilator (case A03), sửa 2 lỗi SVA |
 | 2026-12-08 (7) | 92% | 100% | 100% | 100% | 93% | 67% | Accellera CDC 1.0: định dạng Tcl, nhập/xuất IP abstraction, kiểm tra tích hợp CDC và RDC (§5), sinh SVA; case corpus A01, A02 |
 | 2026-12-08 (6) | 90% | 100% | 100% | 100% | 86% | 67% | GUI GPUI `q3acdc-gui` (6 tab + waiver editor), chạy thật trên Windows |

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install Q3ACDC from an unpacked release folder (Linux, macOS).
+# Install Q3ACDC from an unpacked release folder (Linux).
 #   ./install.sh [--prefix <dir>] [--uninstall]
 # Default prefix: ~/.local (binaries in <prefix>/bin, docs in
 # <prefix>/share/q3acdc). Nothing outside the prefix is changed.

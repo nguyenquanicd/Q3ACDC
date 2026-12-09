@@ -9,7 +9,7 @@ Q3ACDC is a clock domain crossing (CDC) and reset domain crossing (RDC) checker 
 Design rules the project follows:
 
 - **The core uses only `std`.** It has no third-party crates, and `Cargo.lock` has no `source =` line. The GUI is a separate workspace with its own dependencies.
-- **Windows, Linux and macOS** are all supported.
+- **Windows and Linux** are supported, and both have been run for real with byte-identical reports. macOS is out of scope.
 - **RTL names are kept.** No pin, flop or net is optimized away, so every finding points back to the source.
 - **Standalone.** Q3ACDC does not depend on any other Q3A tool.
 
@@ -25,15 +25,14 @@ Milestones come from the roadmap in [docs/Q3ACDC_BRAINSTORM.md](docs/Q3ACDC_BRAI
 | **P1** | RTL front-end, synchronizer rule DSL (tree automaton), unified metastability taint, ternary glitch check, grouping, waivers, HTML/SARIF, minimal GPUI GUI | **100%** | Yes |
 | **P2** | CDCL SAT solver with DRAT output, independent checker `q3acdc-check`, RDC, MTBF, SystemVerilog extensions | **100%** | Yes |
 | **P3** | Model checker (BMC, k-induction, PDR), multi-clock formal checks, template proofs, hierarchical summaries and block models, Accellera CDC/RDC 1.0, GUI cone/waveform/waiver editor, incremental analysis | **100%** | Yes |
-| **P4** | Parallelism, scale to 10–100M cells, signed packages for 3 OSes | **67%** | Not yet |
-| **Total** | | **93%** | |
+| **P4** | Parallelism, scale to 10M cells, signed packages for Windows and Linux | **83%** | Not yet (signing and CI) |
+| **Total** | | **97%** | |
 
 ### 1.1 What is left (P4)
 
 | Item | State | Needs |
 |---|---|---|
-| 100M cells | 10M cells run in 37–45 s with a 2.8 GB peak. 100M needs about 27 GB of RAM and about 10 GB of free disk. | A larger machine |
-| Signing, notarization, CI on 3 OSes | Packages and installers are built. The signing hooks and `.github/workflows/{ci,release}.yml` are written, but so far they have only run on Windows. | Code-signing certificates and a git remote |
+| Windows signing, CI | Packages and installers are built and run on Windows and Linux. The signing hook and `.github/workflows/{ci,release}.yml` are written but have not run. | A code-signing certificate and a git remote |
 | Accellera IP-XACT schema | `q3acdc ipxact` uses the placeholder namespace `urn:q3acdc:draft:accellera-cdc:1.0`, because Accellera has published no XSD for its extensions | The official XSD when Accellera publishes it |
 
 ### 1.2 Measurements
@@ -92,9 +91,8 @@ cargo fmt --check
 |---|---|
 | Windows | `q3acdc-<ver>-windows-<arch>.zip` (static CRT) |
 | Linux | `q3acdc-<ver>-linux-<arch>.tar.gz`, or `-musl` (fully static) with `--target <arch>-unknown-linux-musl` |
-| macOS | `q3acdc-<ver>-macos-universal.tar.gz` (arm64 + x86-64) with `--universal` |
 
-If `Q3ACDC_SIGN_CMD` is set, the script runs it on each binary before archiving: `signtool` on Windows, `codesign` on macOS. Installers: `install.ps1` on Windows, `install.sh` on Linux and macOS. See [packaging/README.txt](packaging/README.txt).
+If `Q3ACDC_SIGN_CMD` is set, the script runs it on each binary before archiving: `signtool` on Windows. Installers: `install.ps1` on Windows, `install.sh` on Linux. See [packaging/README.txt](packaging/README.txt).
 
 ---
 

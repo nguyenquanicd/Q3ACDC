@@ -6,6 +6,7 @@
 | Phiên bản | 0.2 |
 | Ngày | 2026-12-07 |
 | Trạng thái | **Đã chốt 5 quyết định mở (mục 18)**; sẵn sàng triển khai |
+| Thay đổi phạm vi | 2026-12-09: chỉ Windows và Linux; các yêu cầu về macOS (P0-PRD-04, P0-PLT-01, P0-PLT-04) không còn áp dụng |
 | Tài liệu liên quan | `docs/Q3ACDC_BRAINSTORM.md` (kiến trúc tổng thể), `reports/Biên dịch tăng dần RTL nhanh.md` (compile tăng dần) |
 
 Quy ước từ khóa: **PHẢI** (bắt buộc), **NÊN** (khuyến nghị mạnh), **CÓ THỂ** (tùy chọn). Mỗi yêu cầu có mã `P0-xxx-nn` để truy vết tới test.

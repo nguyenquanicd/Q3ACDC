@@ -179,7 +179,7 @@ pub fn glitch_check(
         state.insert(n, 1);
         stack.push((n, true));
         for p in sir.cell_pins(c).rev() {
-            let pin = &sir.pins[p];
+            let pin = sir.pin(p);
             if matches!(pin.role(), Role::In | Role::Sel) && pin.net != NONE {
                 match state.get(&pin.net) {
                     Some(2) => {}
@@ -238,7 +238,7 @@ pub fn glitch_check(
         let mut ins: Vec<Val> = Vec::new();
         let mut sel: Option<Val> = None;
         for p in sir.cell_pins(c) {
-            let pin = &sir.pins[p];
+            let pin = sir.pin(p);
             let v = || val.get(&pin.net).copied();
             match pin.role() {
                 Role::In if pin.net == NONE => ins.push(e.konst(false)),

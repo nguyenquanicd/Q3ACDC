@@ -4,9 +4,11 @@
 pub mod bitset;
 pub mod fastmap;
 pub mod hash;
+pub mod heapstat;
 pub mod intern;
 pub mod os;
 pub mod par;
+pub mod textfile;
 pub mod uf;
 
 pub use bitset::BitSet;
