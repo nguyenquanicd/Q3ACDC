@@ -1,4 +1,5 @@
-# Q3ACDC P0 CI (spec §15): build, test, corpus, small benchmark on five platforms,
+# Q3ACDC P0 CI (spec §15): build, test, corpus, small benchmark on Windows and
+# Linux (x86-64, arm64),
 # then check that every platform produced byte-identical reports (P0-PLT-02).
 name: ci
 
