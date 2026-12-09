@@ -9,7 +9,7 @@ This document follows the roadmap in `docs/Q3ACDC_BRAINSTORM.md` §7. It records
 | **P1** | RTL front-end (Verilog-2005 subset, multi-module elaboration, generate/parameter, `define`/`include`); MCP/handshake recognition (S05); gray recognition (S06); reconvergence (R01); ternary glitch check; cone-hash grouping; waivers (`q3_cdc_waive`, CON-W01); HTML and SARIF 2.1.0 reports; **mutant tests (28/28 caught) and metamorphic tests** (§2.1); **fuzz tests** for every reader (§2.2); **GPUI GUI** `q3acdc-gui` (§3.4) | — |
 | **P2** | CDCL SAT solver (`q3acdc-sat`) with DRAT output; independent DRAT checker (`q3acdc-check`, library + CLI); RDC (A01, A02, S01, C01, G01); MTBF (CDC-T01); `set_input_delay`; **`SAFE_COMB`: SAT glitch check with a DRAT-checked proof** (§3.1); **SystemVerilog extensions** (§2.3) | Unpacked structs, unions, assignment patterns `'{...}`, interface arrays, virtual interfaces |
 | **P3** | `q3acdc-mc`: multi-clock BMC + k-induction (simple path); **PDR/IC3** when k-induction is inconclusive; formal check of bus coherency (F01/F02/F03); **every F01 proof is certified by DRAT** (F04 when certification fails); PDR counterexamples are replayed by BMC; **hierarchical summary** per block in JSON (`hierarchy`), text and HTML; **incremental analysis** (`--cache`, §3.2); **F02 counterexample traces in the report** (`witness`) and GUI view models for the waveform, the waiver editor and the cone schematic (`q3acdc cone`, §3.4); **template proofs**: every synchronizer template proven once (k-induction + DRAT), safe crossings inherit the certificate by hash (§3.7) | **block models**: analyze a block once and reuse its interface logic in a parent (§3.3); **Accellera CDC 1.0** Tcl abstractions: import with integration checks, export, SVA checked in simulation, IP-XACT (§3.8; IP-XACT namespace is a placeholder) |
-| **P4** | Multi-platform CI from P0; streaming zero-copy netlist lexer; chunked parallel netlist parsing; leaner elaborator, CDC and report; **1M cells: 8.2 s → 2.9 s → 1.5 s with name ids through the frontend (target ≤ 3 s met, §4)**; **memory: 1M-cell peak 1623 → 290 MB, S-IR 400 → 96.6 B/cell (target ≤ 100 met), streaming parse and elaboration; 10M cells in about 30 s and 1.13 GB peak (2.79 GB before the 100M-cell memory work), findings equal to the oracle (§4.1, §4.1.1)**; **packages and installers for Windows and Linux (glibc, static musl, aarch64) (§4.2)** | Windows signing is wired but waits for the owner's certificate; a release and CI need a git remote (§4.2). macOS and 100M cells were dropped from the scope on 2026-12-09 |
+| **P4** | Multi-platform CI from P0; streaming zero-copy netlist lexer; chunked parallel netlist parsing; leaner elaborator, CDC and report; **1M cells: 8.2 s → 2.9 s → 1.5 s with name ids through the frontend (target ≤ 3 s met, §4)**; **memory: 1M-cell peak 1623 → 290 MB, S-IR 400 → 96.6 B/cell (target ≤ 100 met), streaming parse and elaboration; 10M cells in about 30 s and 1.13 GB peak (2.79 GB before the 100M-cell memory work), findings equal to the oracle (§4.1, §4.1.1)**; **packages and installers for Windows and Linux (glibc, static musl, aarch64) (§4.2)** | Windows signing runs with a self-signed certificate that the owner accepted, and CI passes on Windows and Linux (§4.2, §5). macOS and 100M cells were dropped from the scope on 2026-12-09 |
 
 Code quality: `cargo fmt --check` and `cargo clippy --workspace --all-targets -D warnings` are clean, and every test target passes. The workspace still uses `std` only, and `Cargo.lock` contains no `source =` line.
 
@@ -596,7 +596,13 @@ Tested locally on Windows: the zip is 1.2 MB; the packaged `q3acdc.exe` imports 
 - `packaging/package.sh` built `q3acdc-0.1.0-linux-x86_64.tar.gz` (1.7 MB), and its checksum verifies. The binary needs only `libc`, `libm` and `libgcc_s`.
 - `install.sh --prefix <temp>` installed it. The installed binary ran cases R01 and R13 with the same exit codes as on Windows. `--uninstall` left no files.
 
-The musl and aarch64 Linux packages, the GUI on Linux, signing and CI have not run yet: the repo has no remote and there is no certificate.
+**Windows signing was run locally** with a self-signed test certificate (`CN=Q3ACDC Test Code Signing (self-signed)`, RSA 3072, SHA-256, 2 years). It sits in the user's certificate store with a non-exportable key, and nothing was added to the trusted root store. `packaging/sign-windows.sh` signs each binary with `signtool` by thumbprint, so no `.pfx` file or password is stored.
+- Both binaries were signed. `Get-AuthenticodeSignature` names that certificate as the signer.
+- A copy with one byte changed reports `HashMismatch`.
+- The signed `q3acdc.exe` runs as before.
+- Windows reports the chain as ending in an untrusted root, as it does for any self-signed certificate. A publicly trusted signature needs a certificate bought from a CA; the same script then works with that certificate's thumbprint.
+
+The musl and aarch64 Linux packages and the GUI on Linux have not run locally.
 
 ## 5. Deviations and what remains
 
@@ -611,7 +617,7 @@ The musl and aarch64 Linux packages, the GUI on Linux, signing and CI have not r
 | Abstract block models | **Done** in the tool's own text format (§3.3), and as Accellera CDC 1.0 Tcl abstractions (§3.8) |
 | Slow oracle for P0-VER | **Done** (§2.4): naive path-enumeration extractor; equal to the engine on the corpus and on random netlists. It found one engine bug, now fixed |
 | CLI | `--text -` used to print the report twice (once as the file, once as the console summary). Fixed |
-| CI | `ci.yml` runs `cargo test --workspace`, so it already covers `q3acdc-sat`, `q3acdc-check`, `q3acdc-mc` and `q3acdc-hdl`. It has not run yet because the repo has no remote |
+| CI | **Passes** on GitHub (private repo `nguyenquanicd/Q3ACDC`, run 48342025377): fmt, clippy and the no-external-dependency check; `cargo test --workspace` on Windows x86-64, Linux x86-64 and Linux arm64; a static musl build; the 100k-cell benchmark against its oracle; byte-identical reports across the platforms. The first run found a bug in the workflow itself (the oracle count picked up the digits of the rule name), now fixed. The release workflow has not run (it needs a `v*` tag) |
 | Packaging and signing | **Done** for packages and installers on Windows and Linux (§4.2). Windows signing runs in `release.yml` once the owner adds the certificate secrets |
 
 ## 6. How to run

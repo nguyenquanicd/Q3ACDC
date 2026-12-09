@@ -25,14 +25,14 @@ Milestones come from the roadmap in [docs/Q3ACDC_BRAINSTORM.md](docs/Q3ACDC_BRAI
 | **P1** | RTL front-end, synchronizer rule DSL (tree automaton), unified metastability taint, ternary glitch check, grouping, waivers, HTML/SARIF, minimal GPUI GUI | **100%** | Yes |
 | **P2** | CDCL SAT solver with DRAT output, independent checker `q3acdc-check`, RDC, MTBF, SystemVerilog extensions | **100%** | Yes |
 | **P3** | Model checker (BMC, k-induction, PDR), multi-clock formal checks, template proofs, hierarchical summaries and block models, Accellera CDC/RDC 1.0, GUI cone/waveform/waiver editor, incremental analysis | **100%** | Yes |
-| **P4** | Parallelism, scale to 10M cells, signed packages for Windows and Linux | **83%** | Not yet (signing and CI) |
-| **Total** | | **97%** | |
+| **P4** | Parallelism, scale to 10M cells, signed packages for Windows and Linux | **100%** | Yes |
+| **Total** | | **100%** | |
 
-### 1.1 What is left (P4)
+### 1.1 Open items (optional)
 
 | Item | State | Needs |
 |---|---|---|
-| Windows signing, CI | Packages and installers are built and run on Windows and Linux. The signing hook and `.github/workflows/{ci,release}.yml` are written but have not run. | A code-signing certificate and a git remote |
+| Publicly trusted signing | Binaries are signed with a self-signed test certificate (accepted by the owner); CI passes on Windows and Linux x86-64/arm64. The release workflow (on a `v*` tag) has not run yet. | A code-signing certificate from a CA, if public trust is needed |
 | Accellera IP-XACT schema | `q3acdc ipxact` uses the placeholder namespace `urn:q3acdc:draft:accellera-cdc:1.0`, because Accellera has published no XSD for its extensions | The official XSD when Accellera publishes it |
 
 ### 1.2 Measurements
@@ -92,7 +92,7 @@ cargo fmt --check
 | Windows | `q3acdc-<ver>-windows-<arch>.zip` (static CRT) |
 | Linux | `q3acdc-<ver>-linux-<arch>.tar.gz`, or `-musl` (fully static) with `--target <arch>-unknown-linux-musl` |
 
-If `Q3ACDC_SIGN_CMD` is set, the script runs it on each binary before archiving: `signtool` on Windows. Installers: `install.ps1` on Windows, `install.sh` on Linux. See [packaging/README.txt](packaging/README.txt).
+If `Q3ACDC_SIGN_CMD` is set, the script runs it on each binary before archiving: `signtool` on Windows. To sign locally with a certificate from your user store (no `.pfx` file), run `Q3ACDC_CERT_SHA1=<thumbprint> Q3ACDC_SIGN_CMD="bash packaging/sign-windows.sh" packaging/package.sh`. Installers: `install.ps1` on Windows, `install.sh` on Linux. See [packaging/README.txt](packaging/README.txt).
 
 ---
 
