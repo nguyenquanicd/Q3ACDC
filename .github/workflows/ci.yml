@@ -64,8 +64,9 @@ jobs:
           test "$code" = 1   # the generator always plants unsynchronized crossings
           s01=$(grep -c '"rule": "CDC-S01"' bench100k/report.json)
           u01=$(grep -c '"rule": "CDC-U01"' bench100k/report.json)
-          exp_s=$(grep '"CDC-S01"' bench100k/oracle.json | tr -dc 0-9)
-          exp_u=$(grep '"CDC-U01"' bench100k/oracle.json | tr -dc 0-9)
+          # the number after the rule name (the name itself holds digits)
+          exp_s=$(sed -n 's/.*"CDC-S01": *\([0-9]*\).*/\1/p' bench100k/oracle.json)
+          exp_u=$(sed -n 's/.*"CDC-U01": *\([0-9]*\).*/\1/p' bench100k/oracle.json)
           # each finding appears in findings, crossings and groups
           test "$s01" = "$((exp_s * 3))" && test "$u01" = "$((exp_u * 3))"
       - uses: actions/upload-artifact@v4
