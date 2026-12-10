@@ -1,0 +1,5 @@
+q3acdc 1
+top "t"
+rtl "t_c3.sv"
+sdc "c.sdc"
+option input_default_domain none

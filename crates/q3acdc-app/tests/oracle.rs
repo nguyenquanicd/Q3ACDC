@@ -309,14 +309,18 @@ fn corpus_cases() -> Vec<PathBuf> {
 /// element `s` an asynchronous reset can clear, a depth-first walk forward
 /// from its output through combinational cells only (no sharing between
 /// sources) to the data pins of same-clock receivers. A pair is a crossing
-/// when some reset of `s` does not also clear the receiver. The set of
-/// (source, receiver) pairs must equal the engine's RDC-C01 findings.
-/// Reset roots come from the engine; the reachability is what is checked.
+/// when some reset of `s` does not also clear the receiver, unless the
+/// receiver is resetless and its capture is forced off by that reset. The
+/// set of (source register, receiver register) pairs must equal the
+/// engine's RDC-C01 findings (one per register pair). Reset roots and the
+/// reset-hold predicate come from the engine; the reachability is what is
+/// checked.
 fn rdc_agrees(label: &str, o: &Outcome) -> usize {
     let (Some(sir), Some(d)) = (&o.sir, &o.dom) else {
         return 0;
     };
-    let roots = q3acdc_cdc::rdc::reset_roots(sir, d);
+    use q3acdc_cdc::rdc;
+    let roots = rdc::reset_roots(sir, d);
     let clocks = |c: u32| -> Vec<u32> {
         let mut v: Vec<u32> = d.seq_clocks[c as usize].iter().map(|e| e.0).collect();
         v.sort();
@@ -361,10 +365,15 @@ fn rdc_agrees(label: &str, o: &Outcome) -> usize {
                 }
                 let empty = BTreeSet::new();
                 let droots = roots.get(&c).unwrap_or(&empty);
-                if sroots.iter().any(|r| !droots.contains(r)) {
+                if let Some(&r) = sroots.iter().find(|r| !droots.contains(r)) {
+                    // the engine's reset-hold predicate, like its reset roots
+                    if droots.is_empty() && rdc::reset_holds_capture(sir, d, s, c, r) {
+                        continue;
+                    }
+                    // reported once per (source register, receiver register)
                     want.insert((
-                        sir.name_of(&sir.cells[s as usize]).to_string(),
-                        sir.name_of(&sir.cells[c as usize]).to_string(),
+                        rdc::register_name(sir.name_of(&sir.cells[s as usize])).to_string(),
+                        rdc::register_name(sir.name_of(&sir.cells[c as usize])).to_string(),
                     ));
                 }
             }
@@ -422,7 +431,12 @@ fn templates_agree(label: &str, o: &Outcome) -> usize {
             .find(|c| c.id == t.id())
             .unwrap_or_else(|| panic!("{label}: no certificate for {}", t.id()));
         assert!(
-            c.status == "proven" || (c.status == "assumed" && t == q3acdc_cdc::Template::LibSync),
+            c.status == "proven"
+                || (c.status == "assumed"
+                    && matches!(
+                        t,
+                        q3acdc_cdc::Template::LibSync | q3acdc_cdc::Template::Fifo
+                    )),
             "{label}: template {} is {} ({})",
             c.id,
             c.status,

@@ -144,6 +144,224 @@ pub(crate) fn cell_reset_roots(sir: &Sir, d: &Domains, c: u32) -> BTreeSet<u32> 
     reset_info(sir, d, c).roots
 }
 
+/// The reset of a source (roots `sroots`, clocks `sck`) that a receiver
+/// (roots `droots`, clocks `dck`) does not share, when the pair is a reset
+/// domain crossing: same or synchronous clocks (an asynchronous pair is a
+/// clock domain crossing, reported by the CDC analysis).
+fn crossing_reset(
+    d: &Domains,
+    sroots: &BTreeSet<u32>,
+    droots: &BTreeSet<u32>,
+    sck: &[u32],
+    dck: &[u32],
+) -> Option<u32> {
+    if sck
+        .iter()
+        .any(|&a| dck.iter().any(|&b| d.rel(a, b) == Rel::Asynchronous))
+    {
+        return None;
+    }
+    sroots.iter().find(|r| !droots.contains(r)).copied()
+}
+
+/// Register of a bit: the name without its trailing bit/word indices
+/// (`mem[3][7]` -> `mem`, `u[1].q[0]` -> `u[1].q`).
+pub fn register_name(s: &str) -> &str {
+    let mut s = s;
+    loop {
+        let b = crate::base_name(s);
+        if b.len() == s.len() {
+            return s;
+        }
+        s = b;
+    }
+}
+
+/// The value reset root `r` takes when it activates reset/set pin `p`
+/// through buffers and inverters only; `None` through other logic.
+fn activating_value(sir: &Sir, d: &Domains, p: usize, r: u32) -> Option<bool> {
+    let pin = sir.pin(p);
+    let active_low = match pin.role() {
+        Role::Rst { active_low } | Role::Set { active_low } => active_low,
+        _ => return None,
+    };
+    let mut n = pin.net;
+    let mut inv = false;
+    for _ in 0..64 {
+        if n == NONE || d.consts[n as usize].is_some() {
+            return None;
+        }
+        if n == r {
+            return Some(active_low == inv);
+        }
+        match sir.driver_cell(n) {
+            Some(b) if { sir.cells[b as usize].kind } == CellKind::Comb(CombOp::Buf) => {
+                n = sir.net_of(b, Role::In)
+            }
+            Some(b) if { sir.cells[b as usize].kind } == CellKind::Comb(CombOp::Inv) => {
+                inv = !inv;
+                n = sir.net_of(b, Role::In)
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Value of flop `f` while reset root `r` is at `v`: 0 when only reset pins
+/// are then active, 1 when only set pins are; `None` otherwise.
+fn value_in_reset(sir: &Sir, d: &Domains, f: u32, r: u32, v: bool) -> Option<bool> {
+    if !matches!(sir.cells[f as usize].kind, CellKind::Flop { .. }) {
+        return None;
+    }
+    let (mut rst, mut set) = (false, false);
+    for p in sir.cell_pins(f) {
+        match sir.pin(p).role() {
+            Role::Rst { .. } if activating_value(sir, d, p, r) == Some(v) => rst = true,
+            Role::Set { .. } if activating_value(sir, d, p, r) == Some(v) => set = true,
+            _ => {}
+        }
+    }
+    match (rst, set) {
+        (true, false) => Some(false),
+        (false, true) => Some(true),
+        _ => None,
+    }
+}
+
+/// Is the capture of resetless receiver `c` forced off while reset `r` is
+/// asserted the way it clears source `s`? The receiver must be a data-hold
+/// flop (enable pin or recirculation mux); its control is evaluated in
+/// three-valued logic with every flop that `r` resets or sets directly
+/// (through buffers and inverters) at its reset value and everything else
+/// unknown. Only a definite "no capture" counts. Then the receiver does not
+/// load the source's reset transition while the reset is asserted; what it
+/// captures on the edge where the reset asserts is written while the design
+/// is being reset and, like any resetless storage, is not relied on after
+/// reset. A source cleared through logic, or a receiver without a hold
+/// control, is always reported.
+pub fn reset_holds_capture(sir: &Sir, d: &Domains, s: u32, c: u32, r: u32) -> bool {
+    let Some(ctl) = crate::hold_control(sir, d, c) else {
+        return false;
+    };
+    let active = crate::hold_active_high(sir, c, ctl);
+    // the value of r that clears the source, which must be direct
+    let Some(v) = [false, true]
+        .into_iter()
+        .find(|&v| value_in_reset(sir, d, s, r, v).is_some())
+    else {
+        return false;
+    };
+    // three-valued evaluation of the control cone (2 = unknown)
+    const X: u8 = 2;
+    let mut val: BTreeMap<u32, u8> = BTreeMap::new();
+    let mut stack = vec![(ctl, false)];
+    let mut steps = 0usize;
+    while let Some((n, post)) = stack.pop() {
+        steps += 1;
+        if steps > 200_000 {
+            return false;
+        }
+        if !post && val.contains_key(&n) {
+            continue;
+        }
+        if let Some(b) = d.consts[n as usize] {
+            val.insert(n, b as u8);
+            continue;
+        }
+        let Some(dc) = sir.driver_cell(n) else {
+            val.insert(n, X);
+            continue;
+        };
+        let kind = sir.cells[dc as usize].kind;
+        let CellKind::Comb(op) = kind else {
+            let x = if kind.is_sequential() {
+                value_in_reset(sir, d, dc, r, v).map_or(X, |b| b as u8)
+            } else {
+                X
+            };
+            val.insert(n, x);
+            continue;
+        };
+        if !post {
+            val.insert(n, X); // stays unknown on a combinational loop
+            stack.push((n, true));
+            for p in sir.cell_pins(dc) {
+                let i = sir.pin_net(p);
+                if matches!(sir.pin(p).role(), Role::In | Role::Sel)
+                    && i != NONE
+                    && !val.contains_key(&i)
+                {
+                    stack.push((i, false));
+                }
+            }
+            continue;
+        }
+        let get = |i: u32| {
+            if i == NONE {
+                X
+            } else {
+                val.get(&i).copied().unwrap_or(X)
+            }
+        };
+        let data: Vec<u8> = sir
+            .cell_pins(dc)
+            .filter(|&p| sir.pin(p).role() == Role::In)
+            .map(|p| get(sir.pin_net(p)))
+            .collect();
+        let and = |v: &[u8]| {
+            if v.contains(&0) {
+                0
+            } else if v.iter().all(|&x| x == 1) {
+                1
+            } else {
+                X
+            }
+        };
+        let or = |v: &[u8]| {
+            if v.contains(&1) {
+                1
+            } else if v.iter().all(|&x| x == 0) {
+                0
+            } else {
+                X
+            }
+        };
+        let not = |x: u8| if x == X { X } else { 1 - x };
+        let xor = |v: &[u8]| {
+            if v.contains(&X) {
+                X
+            } else {
+                v.iter().fold(0, |a, &b| a ^ b)
+            }
+        };
+        let first = data.first().copied().unwrap_or(X);
+        let y = match op {
+            CombOp::Tie0 => 0,
+            CombOp::Tie1 => 1,
+            CombOp::Buf => first,
+            CombOp::Inv => not(first),
+            CombOp::And => and(&data),
+            CombOp::Or => or(&data),
+            CombOp::Nand => not(and(&data)),
+            CombOp::Nor => not(or(&data)),
+            CombOp::Xor => xor(&data),
+            CombOp::Xnor => not(xor(&data)),
+            CombOp::Mux2 => {
+                let b = data.get(1).copied().unwrap_or(X);
+                match get(sir.net_of(dc, Role::Sel)) {
+                    0 => first,
+                    1 => b,
+                    _ if first == b => first,
+                    _ => X,
+                }
+            }
+        };
+        val.insert(n, y);
+    }
+    val.get(&ctl).copied() == Some(u8::from(!active))
+}
+
 /// RDC findings, and the receivers of reset domain crossings (RDC-C01), which
 /// are sources of `meta` for the taint (brainstorm §3.4).
 pub fn analyze_rdc(sir: &Sir, d: &Domains) -> (Vec<Finding>, Vec<u32>) {
@@ -294,56 +512,77 @@ pub fn analyze_rdc(sir: &Sir, d: &Domains) -> (Vec<Finding>, Vec<u32>) {
     // --- reset domain crossings, a query on σ: the elements a reset can clear
     // are the seeds; a same-clock receiver reached through logic that one of
     // the source's resets does not clear is a crossing (the smallest such
-    // reset is named)
+    // reset is named). Crossings are reported once per (source register,
+    // receiver register): the bits of a bus or the words of a memory share
+    // one finding. A resetless receiver whose capture is forced off while the
+    // reset is asserted (`reset_holds_capture`) is not reported.
     let sources: Vec<u32> = infos.keys().copied().collect();
     let reached = crate::taint::reach(sir, d, &sources, false);
     let mut receivers: Vec<u32> = reached.keys().copied().collect();
     receivers.sort();
     let empty = BTreeSet::new();
+    // (source register, receiver register) -> (reset, first source, first receiver, bit pairs)
+    let mut agg: BTreeMap<(String, String), (u32, u32, u32, usize)> = BTreeMap::new();
     for c in receivers {
         let dck = clocks_of(d, c);
         if dck.is_empty() {
             continue;
         }
         let droots = infos.get(&c).map(|i| &i.roots).unwrap_or(&empty);
+        let mut reported = false;
         for &s in &reached[&c] {
-            let sck = clocks_of(d, s);
-            if sck
-                .iter()
-                .any(|&a| dck.iter().any(|&b| d.rel(a, b) == Rel::Asynchronous))
-            {
-                continue; // a clock domain crossing: reported by the CDC analysis
-            }
-            let Some(&r) = infos[&s].roots.iter().find(|r| !droots.contains(r)) else {
+            let Some(r) = crossing_reset(d, &infos[&s].roots, droots, &clocks_of(d, s), &dck)
+            else {
                 continue;
             };
-            let (sn, dn) = (
-                sir.name_of(&sir.cells[s as usize]).to_string(),
-                sir.name_of(&sir.cells[c as usize]).to_string(),
-            );
-            let rname = sir.net_name(r).to_string();
-            let dres = if droots.is_empty() {
-                "no asynchronous reset".to_string()
-            } else {
-                format!(
-                    "reset by {}",
-                    droots
-                        .iter()
-                        .map(|&x| sir.net_name(x))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            };
-            if meta.last() != Some(&c) {
-                meta.push(c);
+            if droots.is_empty() && reset_holds_capture(sir, d, s, c, r) {
+                continue;
             }
-            out.push(Finding {
-                diag: Diag::warning("RDC-C01", sir.cell_loc(c), format!("reset domain crossing: '{sn}' is cleared by '{rname}' but receiver '{dn}' has {dres}"))
-                    .with_objects(vec![sn.clone(), dn.clone()]),
-                group: Some(gid(&["RDC-C01", &rname, &group_name(&sn), &group_name(&dn)])),
-                waiver: None,
-            });
+            reported = true;
+            let key = (
+                register_name(sir.name_of(&sir.cells[s as usize])).to_string(),
+                register_name(sir.name_of(&sir.cells[c as usize])).to_string(),
+            );
+            agg.entry(key).or_insert((r, s, c, 0)).3 += 1;
         }
+        if reported {
+            meta.push(c);
+        }
+    }
+    for ((sreg, dreg), (r, s, c, pairs)) in agg {
+        let (sn, dn) = (
+            sir.name_of(&sir.cells[s as usize]).to_string(),
+            sir.name_of(&sir.cells[c as usize]).to_string(),
+        );
+        let droots = infos.get(&c).map(|i| &i.roots).unwrap_or(&empty);
+        let rname = sir.net_name(r).to_string();
+        let dres = if droots.is_empty() {
+            "no asynchronous reset".to_string()
+        } else {
+            format!(
+                "reset by {}",
+                droots
+                    .iter()
+                    .map(|&x| sir.net_name(x))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        let bits = if pairs > 1 {
+            format!(" ({pairs} bit pairs)")
+        } else {
+            String::new()
+        };
+        out.push(Finding {
+            diag: Diag::warning(
+                "RDC-C01",
+                sir.cell_loc(c),
+                format!("reset domain crossing: '{sreg}' is cleared by '{rname}' but receiver '{dreg}' has {dres}{bits}"),
+            )
+            .with_objects(vec![sreg.clone(), dreg.clone()]),
+            group: Some(gid(&["RDC-C01", &rname, &group_name(&sn), &group_name(&dn)])),
+            waiver: None,
+        });
     }
     (out, meta)
 }

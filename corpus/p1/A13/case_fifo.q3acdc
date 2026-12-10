@@ -1,0 +1,4 @@
+q3acdc 1
+top "t"
+rtl "fifo.sv"
+sdc "c_fifo.sdc"

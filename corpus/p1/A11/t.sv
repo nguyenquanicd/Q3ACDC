@@ -1,0 +1,17 @@
+// A11 (issue A1): 2-phase handshake capture; the enable ANDs the synchronized
+// request with a third input (see the case_*.q3acdc manifests)
+module t(input wire clk_a, input wire clk_b, input wire rst_n, input wire [3:0] d_in, input wire go, input wire rdy,
+         output logic [3:0] q);
+  logic req_a; logic [3:0] data_a;
+  always_ff @(posedge clk_a or negedge rst_n)
+    if (!rst_n) begin req_a <= 1'b0; data_a <= '0; end
+    else if (go) begin req_a <= ~req_a; data_a <= d_in; end
+  logic s1, s2, ack_b, loc_b;
+  always_ff @(posedge clk_b or negedge rst_n)
+    if (!rst_n) begin s1 <= 0; s2 <= 0; loc_b <= 0; end
+    else begin s1 <= req_a; s2 <= s1; loc_b <= ~loc_b; end
+  wire en = (s2 != ack_b) && rdy;
+  always_ff @(posedge clk_b or negedge rst_n)
+    if (!rst_n) begin q <= '0; ack_b <= 0; end
+    else if (en) begin q <= data_a; ack_b <= s2; end
+endmodule

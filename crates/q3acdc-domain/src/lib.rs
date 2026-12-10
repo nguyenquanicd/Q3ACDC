@@ -101,6 +101,8 @@ pub struct Domains {
     /// Nets driving the asynchronous reset pins of IP abstractions: reset
     /// roots of elements inside the IP (so their reset synchronizer is seen).
     pub ip_resets: Vec<u32>,
+    /// `q3_cdc_fifo -memory` patterns: (glob, location).
+    pub fifo_decls: Vec<(String, Loc)>,
 }
 
 impl Domains {
@@ -889,5 +891,10 @@ pub fn infer(sir: &Sir, cons: &Constraints, opt: &Options) -> Domains {
         diags,
         ip_src: BTreeMap::new(),
         ip_resets: Vec::new(),
+        fifo_decls: cons
+            .fifos
+            .iter()
+            .map(|f| (f.memory.clone(), f.loc))
+            .collect(),
     }
 }

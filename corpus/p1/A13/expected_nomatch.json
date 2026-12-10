@@ -1,0 +1,6 @@
+{ "exit_code": 1, "crossings": 16, "groups": 1, "findings": [
+  { "rule": "CDC-U01", "objects": ["mem[0][0]", "mem[1][0]", "mem[2][0]", "mem[3][0]", "q[0]"] },
+  { "rule": "CDC-U01", "objects": ["mem[0][1]", "mem[1][1]", "mem[2][1]", "mem[3][1]", "q[1]"] },
+  { "rule": "CDC-U01", "objects": ["mem[0][2]", "mem[1][2]", "mem[2][2]", "mem[3][2]", "q[2]"] },
+  { "rule": "CDC-U01", "objects": ["mem[0][3]", "mem[1][3]", "mem[2][3]", "mem[3][3]", "q[3]"] },
+  { "rule": "SDC-W01", "objects": ["fifo*.mem"] } ] }

@@ -131,11 +131,18 @@ impl Schematic {
             return;
         }
         let mut level = vec![0usize; n];
-        // relaxation, bounded by n rounds (a combinational loop cannot grow forever)
+        // relaxation, bounded by n rounds (a combinational loop cannot grow forever);
+        // the destination stays in column 0: a wire from its own output back
+        // into its cone (e.g. `en = (s2 != ack) && rdy` capturing `ack`) is a
+        // return wire, not a reason to move it left
         for _ in 0..n {
             let mut changed = false;
             for e in &self.edges {
-                if e.from != e.to && level[e.from] < level[e.to] + 1 && level[e.to] + 1 < n {
+                if e.from != e.to
+                    && self.nodes[e.from].role != "dest"
+                    && level[e.from] < level[e.to] + 1
+                    && level[e.to] + 1 < n
+                {
                     level[e.from] = level[e.to] + 1;
                     changed = true;
                 }

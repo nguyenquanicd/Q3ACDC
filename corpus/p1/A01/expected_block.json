@@ -4,5 +4,4 @@
   { "rule": "CDC-U01", "objects": ["bus[1]", "q_b[1]"] },
   { "rule": "CDC-S01", "objects": ["d_sync", "s1"] },
   { "rule": "RDC-A01", "objects": ["rst_n", "clk_b"] },
-  { "rule": "RDC-C01", "objects": ["s2", "q_b[0]"] },
-  { "rule": "RDC-C01", "objects": ["s2", "q_b[1]"] } ] }
+  { "rule": "RDC-C01", "objects": ["s2", "q_b"] } ] }

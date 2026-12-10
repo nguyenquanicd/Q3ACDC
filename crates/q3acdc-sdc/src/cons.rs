@@ -138,6 +138,15 @@ pub struct MinStages {
     pub loc: Loc,
 }
 
+/// `q3_cdc_fifo -memory <glob>`: reads of the matching memory (the register
+/// name without its indices, e.g. `u_fifo.mem`) across clock domains are an
+/// asynchronous FIFO, safe by declaration (CDC-S07).
+#[derive(Clone, Debug)]
+pub struct FifoDecl {
+    pub memory: String,
+    pub loc: Loc,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Constraints {
     pub clocks: Vec<ClockDef>,
@@ -148,6 +157,7 @@ pub struct Constraints {
     pub sync_cells: Vec<SyncCellDecl>,
     pub min_stages: Vec<MinStages>,
     pub waivers: Vec<Waiver>,
+    pub fifos: Vec<FifoDecl>,
 }
 
 impl Constraints {

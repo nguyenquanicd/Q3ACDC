@@ -1,0 +1,8 @@
+{ "exit_code": 0, "crossings": 5, "groups": 2, "findings": [
+  { "rule": "CDC-S01", "objects": ["req_a", "s1"] },
+  { "rule": "CDC-S05", "objects": ["data_a[0]", "q[0]"] },
+  { "rule": "CDC-S05", "objects": ["data_a[1]", "q[1]"] },
+  { "rule": "CDC-S05", "objects": ["data_a[2]", "q[2]"] },
+  { "rule": "CDC-S05", "objects": ["data_a[3]", "q[3]"] },
+  { "rule": "RDC-A01", "objects": ["rst_n", "clk_a"] },
+  { "rule": "RDC-A01", "objects": ["rst_n", "clk_b"] } ] }
