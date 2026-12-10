@@ -290,6 +290,8 @@ mod tests {
         assert_eq!(eval("1 + 2 * 3").unwrap(), Num::I(7));
         assert_eq!(eval("10 / 4.0").unwrap(), Num::F(2.5));
         assert_eq!(eval("(2 > 1) && !0").unwrap(), Num::I(1));
+        assert_eq!(eval("!1").unwrap(), Num::I(0));
+        assert_eq!(eval("!!2 && !(1 != 1)").unwrap(), Num::I(1));
         assert_eq!(eval("\"clk_a\" == \"clk_a\"").unwrap(), Num::I(1));
         assert_eq!(eval("abc ne \"abd\" && 1").unwrap(), Num::I(1));
         assert_eq!(eval("\"3\" == 3").unwrap(), Num::I(1));

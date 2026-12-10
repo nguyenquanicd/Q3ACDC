@@ -57,18 +57,78 @@ const IGNORED: &[&str] = &[
     "set_sdc_version",
 ];
 
-struct Fatal(Diag);
+/// Tcl commands built into the interpreter (a `proc` may not redefine them).
+const TCL_CMDS: &[&str] = &[
+    "concat", "error", "expr", "foreach", "global", "if", "info", "lindex", "list", "llength",
+    "proc", "puts", "return", "set", "unset", "upvar",
+];
 
-type TR = Result<String, Fatal>;
+/// SDC and `q3_cdc_*` commands with a handler (a `proc` may not redefine them).
+const SDC_CMDS: &[&str] = &[
+    "get_ports",
+    "get_pins",
+    "get_nets",
+    "get_cells",
+    "get_clocks",
+    "create_clock",
+    "create_generated_clock",
+    "set_clock_groups",
+    "set_case_analysis",
+    "q3_cdc_static",
+    "q3_cdc_input_domain",
+    "set_input_delay",
+    "q3_cdc_sync_cell",
+    "q3_cdc_min_sync_stages",
+    "q3_cdc_waive",
+];
+
+fn is_builtin(name: &str) -> bool {
+    TCL_CMDS.contains(&name) || SDC_CMDS.contains(&name) || IGNORED.contains(&name)
+}
+
+/// Maximum number of commands evaluated by one interpreter (all files together).
+/// Guards against runaway recursion fan-out and nested loops; exceeding it is SDC-E01.
+const MAX_STEPS: u64 = 20_000_000;
+
+/// Abnormal completion of a script: a Tcl error (stops the current file) or `return`.
+enum Flow {
+    /// A Tcl error. It unwinds every enclosing command and proc call and stops the file.
+    Error(Diag),
+    /// `return ?value?`: ends the innermost proc call (or, at file level, the file).
+    Return(String),
+}
+
+type TR = Result<String, Flow>;
+
+/// A variable slot in a call frame: a value, or an `upvar`/`global` link to
+/// variable `name` in frame `frame`.
+#[derive(Clone, Debug)]
+enum Var {
+    Val(String),
+    Link(usize, String),
+}
+
+/// A user-defined `proc`.
+struct Proc {
+    /// Parameters in order, with an optional default value. A last parameter
+    /// named `args` collects the remaining arguments as a list.
+    params: Vec<(String, Option<String>)>,
+    body: String,
+    file: q3acdc_text::FileName,
+    line: u32,
+}
 
 pub struct Interp<'a> {
     pub cons: Constraints,
     pub diags: Vec<Diag>,
-    vars: BTreeMap<String, String>,
+    /// Call frames; frame 0 holds the global variables, one more per active proc call.
+    frames: Vec<BTreeMap<String, Var>>,
+    procs: BTreeMap<String, Arc<Proc>>,
     db: &'a dyn ObjectDb,
     mode: SdcMode,
     file: q3acdc_text::FileName,
     depth: u32,
+    steps: u64,
 }
 
 impl<'a> Interp<'a> {
@@ -76,28 +136,83 @@ impl<'a> Interp<'a> {
         Interp {
             cons: Constraints::default(),
             diags: Vec::new(),
-            vars: BTreeMap::new(),
+            frames: vec![BTreeMap::new()],
+            procs: BTreeMap::new(),
             db,
             mode,
             file: Default::default(),
             depth: 0,
+            steps: 0,
         }
     }
 
-    /// Evaluate one file. Syntax errors stop the file (SDC-E01); command errors are recorded and evaluation continues.
+    /// Evaluate one file. Tcl errors stop the file: syntax and runtime errors
+    /// (SDC-E01) and a script's own `error` command (SDC-E03). Semantic errors of
+    /// constraint commands are recorded and evaluation continues. A `return` at
+    /// file level ends the file quietly. Variables and procs carry over to later files.
     pub fn run_file(&mut self, file: &Arc<str>, src: &str) {
         self.file = file.into();
-        if let Err(Fatal(d)) = self.eval(src, 1) {
-            self.diags.push(d);
+        self.frames.truncate(1);
+        match self.eval(src, 1) {
+            Err(Flow::Error(d)) => self.diags.push(d),
+            Ok(_) | Err(Flow::Return(_)) => {}
         }
+        self.frames.truncate(1);
     }
 
     fn loc(&self, line: u32) -> Loc {
         Loc::new(self.file, line, 1)
     }
 
-    fn syntax(&self, line: u32, m: impl Into<String>) -> Fatal {
-        Fatal(Diag::error("SDC-E01", self.loc(line), m))
+    fn syntax(&self, line: u32, m: impl Into<String>) -> Flow {
+        Flow::Error(Diag::error("SDC-E01", self.loc(line), m))
+    }
+
+    // ------------------------------------------------------------ variables
+
+    /// Follow `upvar`/`global` links from variable `name` in frame `frame` to the
+    /// slot that holds (or would hold) its value. `::name` is the global `name`.
+    fn resolve_in(&self, frame: usize, name: &str) -> (usize, String) {
+        let (mut f, mut n) = match name.strip_prefix("::") {
+            Some(g) => (0, g.to_string()),
+            None => (frame, name.to_string()),
+        };
+        // Links always point to a terminal slot when created; the bound is a safety net.
+        for _ in 0..64 {
+            match self.frames[f].get(&n) {
+                Some(Var::Link(f2, n2)) => {
+                    f = *f2;
+                    n = n2.clone();
+                }
+                _ => break,
+            }
+        }
+        (f, n)
+    }
+
+    fn top(&self) -> usize {
+        self.frames.len() - 1
+    }
+
+    fn get_var(&self, name: &str) -> Option<String> {
+        let (f, n) = self.resolve_in(self.top(), name);
+        match self.frames[f].get(&n) {
+            Some(Var::Val(v)) => Some(v.clone()),
+            _ => None,
+        }
+    }
+
+    fn set_var(&mut self, name: &str, value: String) {
+        let (f, n) = self.resolve_in(self.top(), name);
+        self.frames[f].insert(n, Var::Val(value));
+    }
+
+    /// Unset the value a name refers to; an `upvar` link itself is kept, as in Tcl.
+    fn unset_var(&mut self, name: &str) {
+        let (f, n) = self.resolve_in(self.top(), name);
+        if let Some(Var::Val(_)) = self.frames[f].get(&n) {
+            self.frames[f].remove(&n);
+        }
     }
 
     // ------------------------------------------------------------ parsing
@@ -246,8 +361,8 @@ impl<'a> Interp<'a> {
                     if name.is_empty() {
                         out.push('$');
                     } else {
-                        match self.vars.get(&name) {
-                            Some(v) => out.push_str(v),
+                        match self.get_var(&name) {
+                            Some(v) => out.push_str(&v),
                             None => {
                                 return Err(self.syntax(
                                     *line,
@@ -304,25 +419,30 @@ impl<'a> Interp<'a> {
     // ------------------------------------------------------------ commands
 
     fn command(&mut self, w: Vec<(String, u32)>, line: u32) -> TR {
+        self.steps += 1;
+        if self.steps > MAX_STEPS {
+            return Err(self.syntax(
+                line,
+                format!("evaluation limit exceeded ({MAX_STEPS} commands)"),
+            ));
+        }
         let name = w[0].0.clone();
         let args: Vec<String> = w[1..].iter().map(|x| x.0.clone()).collect();
         let arg_lines: Vec<u32> = w[1..].iter().map(|x| x.1).collect();
         match name.as_str() {
             "set" => match args.len() {
                 1 => self
-                    .vars
-                    .get(&args[0])
-                    .cloned()
+                    .get_var(&args[0])
                     .ok_or_else(|| self.syntax(line, format!("can't read \"{}\"", args[0]))),
                 2 => {
-                    self.vars.insert(args[0].clone(), args[1].clone());
+                    self.set_var(&args[0], args[1].clone());
                     Ok(args[1].clone())
                 }
                 _ => Err(self.syntax(line, "wrong # args: should be \"set varName ?newValue?\"")),
             },
             "unset" => {
                 for a in &args {
-                    self.vars.remove(a);
+                    self.unset_var(a);
                 }
                 Ok(String::new())
             }
@@ -343,7 +463,7 @@ impl<'a> Interp<'a> {
                 }
                 let items = list::split(&args[1]).map_err(|e| self.syntax(line, e))?;
                 for it in items {
-                    self.vars.insert(args[0].clone(), it);
+                    self.set_var(&args[0], it);
                     self.eval(&args[2], arg_lines[2])?;
                 }
                 Ok(String::new())
@@ -373,10 +493,35 @@ impl<'a> Interp<'a> {
                 Ok(l.get(idx).cloned().unwrap_or_default())
             }
             "puts" => Ok(String::new()),
-            "proc" => {
-                self.unsupported(&name, line);
+            "proc" => self.cmd_proc(&args, &arg_lines, line),
+            "return" => match args.len() {
+                0 => Err(Flow::Return(String::new())),
+                1 => Err(Flow::Return(args[0].clone())),
+                _ => Err(self.syntax(line, "return: options are not supported")),
+            },
+            "upvar" => self.cmd_upvar(&args, line),
+            "global" => {
+                if self.top() > 0 {
+                    for a in &args {
+                        let local = a.rsplit("::").next().unwrap_or(a);
+                        let other = a.trim_start_matches("::");
+                        self.link_var(0, other, local, line)?;
+                    }
+                }
                 Ok(String::new())
             }
+            "info" => self.cmd_info(&args, line),
+            "error" => match args.first() {
+                Some(m) => Err(Flow::Error(Diag::error(
+                    "SDC-E03",
+                    self.loc(line),
+                    m.clone(),
+                ))),
+                None => Err(self.syntax(
+                    line,
+                    "wrong # args: should be \"error message ?errorInfo? ?errorCode?\"",
+                )),
+            },
             "get_ports" | "get_pins" | "get_nets" | "get_cells" | "get_clocks" => {
                 self.cmd_get(&name, &args, line)
             }
@@ -398,10 +543,203 @@ impl<'a> Interp<'a> {
                 ));
                 Ok(String::new())
             }
-            _ => {
-                self.unsupported(&name, line);
-                Ok(String::new())
+            _ => match self.procs.get(&name).cloned() {
+                Some(p) => self.call_proc(&name, &p, &args, line),
+                None => {
+                    self.unsupported(&name, line);
+                    Ok(String::new())
+                }
+            },
+        }
+    }
+
+    /// `proc name params body`. Redefining a user proc replaces it (as in Tcl).
+    /// Redefining a built-in Tcl or SDC command is refused with SDC-W04 and the
+    /// built-in stays in effect, so a script cannot silently change what a
+    /// constraint command means.
+    fn cmd_proc(&mut self, args: &[String], lines: &[u32], line: u32) -> TR {
+        if args.len() != 3 {
+            return Err(self.syntax(line, "wrong # args: should be \"proc name args body\""));
+        }
+        let name = args[0].trim_start_matches("::").to_string();
+        let mut params = Vec::new();
+        for spec in list::split(&args[1]).map_err(|e| self.syntax(line, e))? {
+            let f = list::split(&spec).map_err(|e| self.syntax(line, e))?;
+            match f.as_slice() {
+                [n] if !n.is_empty() => params.push((n.clone(), None)),
+                [n, d] if !n.is_empty() => params.push((n.clone(), Some(d.clone()))),
+                [] | [_] | [_, _] => {
+                    return Err(self.syntax(line, format!("proc '{name}': argument with no name")));
+                }
+                _ => {
+                    return Err(self.syntax(
+                        line,
+                        format!("proc '{name}': too many fields in argument specifier \"{spec}\""),
+                    ));
+                }
             }
+        }
+        if is_builtin(&name) {
+            self.diags.push(
+                Diag::warning(
+                    "SDC-W04",
+                    self.loc(line),
+                    format!(
+                        "proc '{name}' redefines a built-in command; the definition is ignored"
+                    ),
+                )
+                .with_objects(vec![name]),
+            );
+            return Ok(String::new());
+        }
+        self.procs.insert(
+            name,
+            Arc::new(Proc {
+                params,
+                body: args[2].clone(),
+                file: self.file,
+                line: lines[2],
+            }),
+        );
+        Ok(String::new())
+    }
+
+    /// Call a user proc in a new frame. Errors inside the body are located in
+    /// the file that defined the proc.
+    #[inline(never)]
+    fn call_proc(&mut self, name: &str, p: &Proc, args: &[String], line: u32) -> TR {
+        let mut frame = BTreeMap::new();
+        let mut k = 0;
+        let n = p.params.len();
+        let mut wrong = false;
+        for (i, (pn, def)) in p.params.iter().enumerate() {
+            let v = if pn == "args" && i + 1 == n {
+                let rest = args.get(k..).unwrap_or(&[]);
+                k = args.len();
+                list::join(rest)
+            } else if let Some(a) = args.get(k) {
+                k += 1;
+                a.clone()
+            } else if let Some(d) = def {
+                d.clone()
+            } else {
+                wrong = true;
+                break;
+            };
+            frame.insert(pn.clone(), Var::Val(v));
+        }
+        if wrong || k < args.len() {
+            let mut usage = name.to_string();
+            for (i, (pn, def)) in p.params.iter().enumerate() {
+                if pn == "args" && i + 1 == n {
+                    usage.push_str(" ?arg ...?");
+                } else if def.is_some() {
+                    usage.push_str(&format!(" ?{pn}?"));
+                } else {
+                    usage.push_str(&format!(" {pn}"));
+                }
+            }
+            return Err(self.syntax(line, format!("wrong # args: should be \"{usage}\"")));
+        }
+        self.frames.push(frame);
+        let caller_file = std::mem::replace(&mut self.file, p.file);
+        let r = self.eval(&p.body, p.line);
+        self.file = caller_file;
+        self.frames.pop();
+        match r {
+            Err(Flow::Return(v)) => Ok(v),
+            other => other,
+        }
+    }
+
+    /// `upvar ?level? otherVar myVar ?otherVar myVar ...?`; level is `#N`
+    /// (absolute frame, `#0` = global) or `N` (frames up, default 1).
+    fn cmd_upvar(&mut self, args: &[String], line: u32) -> TR {
+        let looks_like_level = |s: &str| {
+            let d = s.strip_prefix('#').unwrap_or(s);
+            !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
+        };
+        let (level, rest) = match args.first() {
+            Some(a) if looks_like_level(a) => (a.as_str(), &args[1..]),
+            _ => ("1", args),
+        };
+        if rest.is_empty() || rest.len() % 2 != 0 {
+            return Err(self.syntax(
+                line,
+                "wrong # args: should be \"upvar ?level? otherVar localVar ?otherVar localVar ...?\"",
+            ));
+        }
+        let top = self.top();
+        let target = match level.strip_prefix('#') {
+            Some(abs) => abs.parse::<usize>().ok().filter(|&f| f <= top),
+            None => level
+                .parse::<usize>()
+                .ok()
+                .and_then(|up| top.checked_sub(up)),
+        }
+        .ok_or_else(|| self.syntax(line, format!("bad level \"{level}\"")))?;
+        for pair in rest.chunks(2) {
+            self.link_var(target, &pair[0], &pair[1], line)?;
+        }
+        Ok(String::new())
+    }
+
+    /// Make `local` in the current frame refer to `other` in frame `target`.
+    fn link_var(&mut self, target: usize, other: &str, local: &str, line: u32) -> Result<(), Flow> {
+        let top = self.top();
+        let (f, n) = self.resolve_in(target, other);
+        if f == top && n == local {
+            return Err(self.syntax(line, "can't upvar from variable to itself"));
+        }
+        if let Some(Var::Val(_)) = self.frames[top].get(local) {
+            return Err(self.syntax(line, format!("variable \"{local}\" already exists")));
+        }
+        self.frames[top].insert(local.to_string(), Var::Link(f, n));
+        Ok(())
+    }
+
+    /// `info exists varName`, `info procs ?pattern?`, `info commands ?pattern?`.
+    fn cmd_info(&mut self, args: &[String], line: u32) -> TR {
+        let pat = |k: usize| args.get(k).map(|s| s.as_str()).unwrap_or("*");
+        match args.first().map(|s| s.as_str()) {
+            Some("exists") if args.len() == 2 => Ok(if self.get_var(&args[1]).is_some() {
+                "1"
+            } else {
+                "0"
+            }
+            .to_string()),
+            Some("procs") if args.len() <= 2 => {
+                let p = pat(1);
+                let names: Vec<String> = self
+                    .procs
+                    .keys()
+                    .filter(|n| glob_match(p, n))
+                    .cloned()
+                    .collect();
+                Ok(list::join(&names))
+            }
+            Some("commands") if args.len() <= 2 => {
+                let p = pat(1);
+                let mut names: Vec<String> = TCL_CMDS
+                    .iter()
+                    .chain(SDC_CMDS)
+                    .chain(IGNORED)
+                    .map(|s| s.to_string())
+                    .chain(self.procs.keys().cloned())
+                    .filter(|n| glob_match(p, n))
+                    .collect();
+                names.sort();
+                names.dedup();
+                Ok(list::join(&names))
+            }
+            Some(s @ ("exists" | "procs" | "commands")) => {
+                Err(self.syntax(line, format!("wrong # args to 'info {s}'")))
+            }
+            Some(s) => Err(self.syntax(line, format!("info: subcommand '{s}' is not supported"))),
+            None => Err(self.syntax(
+                line,
+                "wrong # args: should be \"info subcommand ?arg ...?\"",
+            )),
         }
     }
 
@@ -1189,5 +1527,159 @@ foo_bar 1
         let rules: Vec<_> = it.diags.iter().map(|d| d.rule).collect();
         assert_eq!(rules, vec!["SDC-I01", "SDC-E02"]);
         assert_eq!(it.diags[1].loc.line, 10);
+    }
+
+    fn run(src: &str) -> Interp<'static> {
+        static DB: Db = Db;
+        let mut it = Interp::new(&DB, SdcMode::Strict);
+        it.run_file(&Arc::from("p.sdc"), src);
+        it
+    }
+
+    fn rules(it: &Interp) -> Vec<(&'static str, u32)> {
+        it.diags.iter().map(|d| (d.rule, d.loc.line)).collect()
+    }
+
+    /// Issue S1: the report's SDC, with `upvar #0`, `info exists`, `!` and `error`.
+    const S1: &str = r#"proc def_default {name value} {
+  upvar #0 $name var
+  if {![info exists var]} {
+    set var $value
+  }
+}
+def_default T_CLK  10.0
+def_default N_SYNC 2
+create_clock -name clk -period $T_CLK [get_ports clk_a]
+if {$N_SYNC < 2} { error "N_SYNC must be 2 or more" }
+"#;
+
+    #[test]
+    fn proc_defaults_upvar_global() {
+        let it = run(S1);
+        assert_eq!(rules(&it), vec![]);
+        assert_eq!(it.cons.clocks.len(), 1);
+        assert_eq!(it.cons.clocks[0].period_ps, Some(10_000));
+        assert_eq!(it.get_var("N_SYNC").as_deref(), Some("2"));
+        // proc locals do not leak into the global frame
+        assert_eq!(it.get_var("var"), None);
+        assert_eq!(it.get_var("name"), None);
+        // a value set before the call is kept
+        let it = run(&format!("set T_CLK 4\nset N_SYNC 3\n{S1}"));
+        assert_eq!(rules(&it), vec![]);
+        assert_eq!(it.cons.clocks[0].period_ps, Some(4_000));
+    }
+
+    #[test]
+    fn error_command_is_reported_and_stops_the_file() {
+        let it = run(&format!(
+            "set N_SYNC 1\n{S1}create_clock -name late -period 5\n"
+        ));
+        assert_eq!(rules(&it), vec![("SDC-E03", 11)]);
+        assert_eq!(it.diags[0].message, "N_SYNC must be 2 or more");
+        // the clock before the error is kept; the command after it is not run
+        assert_eq!(it.cons.clocks.len(), 1);
+        assert_eq!(it.cons.clocks[0].name, "clk");
+        // `error` inside a proc is located at the `error` command
+        let it = run(
+            "proc chk {n} {\n  if {$n < 2} {\n    error \"too few: $n\"\n  }\n}\nchk 3\nchk 1\n",
+        );
+        assert_eq!(rules(&it), vec![("SDC-E03", 3)]);
+        assert_eq!(it.diags[0].message, "too few: 1");
+    }
+
+    #[test]
+    fn proc_args_return_and_scope() {
+        let src = r#"
+proc add {a {b 5} args} { return [expr {$a + $b + [llength $args]}] }
+set r1 [add 1]
+set r2 [add 1 2]
+set r3 [add 1 2 x y z]
+proc early {x} { if {$x} { return yes }; return no }
+set r4 [early 1]
+set r5 [early 0]
+proc last {} { set q 7 }
+set r6 [last]
+set g 1
+proc see_global {} { global g; set g 2; return [info exists g] }
+set r7 [see_global]
+proc local_only {} { info exists g }
+set r8 [local_only]
+proc bump {vn} { upvar $vn v; set v [expr {$v + 1}] }
+proc outer {} { set c 10; bump c; return $c }
+set r9 [outer]
+set ra [info procs b*]
+set rb $::g
+"#;
+        let it = run(src);
+        assert_eq!(rules(&it), vec![]);
+        let v = |n: &str| it.get_var(n).unwrap();
+        assert_eq!(v("r1"), "6");
+        assert_eq!(v("r2"), "3");
+        assert_eq!(v("r3"), "6");
+        assert_eq!(v("r4"), "yes");
+        assert_eq!(v("r5"), "no");
+        assert_eq!(v("r6"), "7");
+        assert_eq!(v("r7"), "1");
+        assert_eq!(v("g"), "2");
+        assert_eq!(v("r8"), "0");
+        assert_eq!(v("r9"), "11");
+        assert_eq!(v("ra"), "bump");
+        assert_eq!(v("rb"), "2");
+    }
+
+    #[test]
+    fn proc_errors() {
+        // wrong # args is a Tcl error (SDC-E01) and stops the file
+        let it = run("proc p {a b} {}\np 1\ncreate_clock -name c -period 1\n");
+        assert_eq!(rules(&it), vec![("SDC-E01", 2)]);
+        assert!(it.diags[0].message.contains("should be \"p a b\""));
+        assert!(it.cons.clocks.is_empty());
+        // a variable read in a proc does not see globals without upvar/global
+        let it = run("set x 1\nproc p {} {\n  return $x\n}\np\n");
+        assert_eq!(rules(&it), vec![("SDC-E01", 3)]);
+        // upvar beyond the global frame
+        let it = run("upvar 1 a b\n");
+        assert_eq!(rules(&it), vec![("SDC-E01", 1)]);
+        // runaway recursion hits the nesting limit, not the stack
+        let it = run("proc f {n} { f [expr {$n + 1}] }\nf 0\n");
+        assert_eq!(rules(&it), vec![("SDC-E01", 1)]);
+        assert!(it.diags[0].message.contains("nesting too deep"));
+        // `return` at file level ends the file quietly
+        let it = run("return\ncreate_clock -name c -period 1\n");
+        assert_eq!(rules(&it), vec![]);
+        assert!(it.cons.clocks.is_empty());
+    }
+
+    #[test]
+    fn proc_cannot_redefine_builtins() {
+        let it = run(
+            "proc create_clock {args} {}\nproc set {a b} {}\ncreate_clock -name c -period 2\nset y 3\n",
+        );
+        assert_eq!(rules(&it), vec![("SDC-W04", 1), ("SDC-W04", 2)]);
+        assert_eq!(it.cons.clocks.len(), 1);
+        assert_eq!(it.get_var("y").as_deref(), Some("3"));
+        // a user proc may be redefined (Tcl semantics)
+        let it = run("proc p {} { return 1 }\nproc p {} { return 2 }\nset r [p]\n");
+        assert_eq!(rules(&it), vec![]);
+        assert_eq!(it.get_var("r").as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn procs_and_globals_carry_over_files() {
+        static DB: Db = Db;
+        let mut it = Interp::new(&DB, SdcMode::Strict);
+        it.run_file(
+            &Arc::from("a.sdc"),
+            "set P 8\nproc per {} {\n  global P\n  return $P\n}\n",
+        );
+        it.run_file(
+            &Arc::from("b.sdc"),
+            "create_clock -name c -period [per] [get_ports clk_a]\nproc bad {} {\n  error boom\n}\n",
+        );
+        it.run_file(&Arc::from("c.sdc"), "\nbad\n");
+        assert_eq!(it.cons.clocks[0].period_ps, Some(8_000));
+        // the error is located in the file and line that define the `error` command
+        assert_eq!(it.diags.len(), 1);
+        assert_eq!(it.diags[0].loc.to_string(), "b.sdc:3:1");
     }
 }
