@@ -68,6 +68,7 @@ Mọi hạng mục của lộ trình đã xong; các việc trong bảng trên l
 
 | Ngày | Tổng | P0 | P1 | P2 | P3 | P4 | Thay đổi chính |
 |---|---|---|---|---|---|---|---|
+| 2026-12-11 | 100% | 100% | 100% | 100% | 100% | 100% | Sửa 16 lỗi của báo cáo review 2026-12-10: front end RTL F1–F11 (size cast, mảng unpacked `[N]` và `'{...}`, khai báo trong block, `return`, part-select biến ở vế trái, generate `case`, `int unsigned`, attribute có giá trị, `$error`/`$warning`, bỏ qua code mô phỏng có cảnh báo, phục hồi lỗi); SDC `proc`/`upvar`/`info exists`/`error` (S1); CDC/RDC A1–A4 (data-hold với input cùng miền và thanh ghi nguồn được giữ, FIFO bất đồng bộ `CDC-S07` và `q3_cdc_fifo`, RDC-C01 gộp theo cặp thanh ghi). 130 test, 82 case corpus, report 1M/2M giống từng byte |
 | 2026-12-09 (6) | 100% | 100% | 100% | 100% | 100% | 100% | Git remote GitHub (private), CI qua trên Windows và Linux x86-64/arm64; ký số Windows bằng chứng thư tự ký (chủ dự án chấp nhận). Sửa lỗi đọc `oracle.json` trong `ci.yml` |
 | 2026-12-09 (5) | 97% | 100% | 100% | 100% | 100% | 83% | Thu hẹp phạm vi: bỏ macOS (đóng gói, ký, notarize, CI) và bỏ chạy 100M. Scale tính theo 10M (đạt) |
 | 2026-12-09 (4) | 93% | 100% | 100% | 100% | 100% | 67% | Chạy thật trên Linux (WSL2 Ubuntu 24.04): build, test, report giống bản Windows từng byte, gói và installer. Điểm không đổi vì còn macOS và ký số |

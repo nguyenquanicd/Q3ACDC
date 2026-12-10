@@ -5,7 +5,7 @@
 | Document | `docs/Q3ACDC_PRODUCT_SPEC.md` |
 | Product | Q3ACDC 0.1.0: clock domain crossing (CDC) and reset domain crossing (RDC) checker |
 | Author | VLSI Technology (VLSIT) |
-| Date | 2026-12-10 |
+| Date | 2026-12-11 (updated for the fixes to the 2026-12-10 issue report) |
 | Status | Describes the implementation as built at the end of roadmap P4 (all milestones complete) |
 | Related | `README.md` (user overview), `docs/Q3ACDC_SPEC_P0.md` (P0 requirements), `docs/Q3ACDC_BRAINSTORM.md` (design rationale), `docs/P1_P3_RESULTS.md` (measurements) |
 
@@ -334,14 +334,19 @@ The chunk size is fixed, so the split never depends on the thread count. Any err
 - `parameter`, `localparam` and `typedef`;
 - packed `enum` and `struct packed`, and multi-dimensional packed arrays;
 - `assign`, `always`, `always_ff`, `always_comb` and `always_latch`;
-- generate `for`/`if` and named blocks;
-- `function`;
+- generate `for`/`if`/`case` and named blocks;
+- `function` with `return`, and declarations inside `begin…end` blocks and functions (lowered as `<label>.<name>`, or `$blk<line>.<name>` for an unnamed block);
+- unpacked arrays `[N]` (= `[0:N-1]`) and constant parameter arrays with `'{a, b, …}` or `'{default: x}`;
+- size casts by any constant expression, such as `$bits(x)'(e)` and `(W+1)'(e)`;
+- loop variables of any integer type, signed or unsigned;
+- attributes with values, `(* a = "v" *)`;
+- elaboration tasks `$fatal`/`$error` (HDL-E05), `$warning` (HDL-W09) and `$info` (HDL-I02) in taken generate branches;
 - instances with named or positional connections, and instance arrays;
 - `if`, `case`/`casez`/`casex` (with `unique`/`priority`) and `for`;
 - blocking and non-blocking assignments, compound assignment, `++`/`--`;
 - part selects `+:`/`-:`, `inside`, size casts, signed casts and `pkg::name`.
 
-Verification constructs (`initial`, `assert`, `property`, `specify`…) are skipped. The constructs listed in §16 are rejected with `HDL-E02`. Syntax errors (`HDL-E01`) are recovered at item level.
+Verification constructs (`assert`, `property`, `specify`…) are skipped. Simulation-only processes (`initial`, `final`, `always` without an event control) are left out with HDL-W10, and functions that use `string` or have syntax errors are left out with HDL-W11 when synthesizable code never calls them; their errors are reported only if it does. After a bad statement the parser skips to the end of that statement and continues in the same block, so one root cause gives one error. The constructs listed in §16 are rejected with `HDL-E02`. Syntax errors (`HDL-E01`) are recovered at item level.
 
 **Technique: lowering to gates with names kept.** `lower_design` turns RTL into `q3_*` netlist modules. The rules (L1–L8):
 - **Parameters.** The top is lowered first, then every module with default parameters. A specialisation is named `name#(P=v,…)` and memoised.
@@ -383,6 +388,7 @@ Verification constructs (`initial`, `assert`, `property`, `specify`…) are skip
 | `set_case_analysis` | Constants for mode selection |
 | `set_input_delay -clock` | Domain of an input port |
 | `q3_cdc_static`, `q3_cdc_input_domain`, `q3_cdc_sync_cell`, `q3_cdc_min_sync_stages`, `q3_cdc_waive` | CDC constraints and waivers |
+| `q3_cdc_fifo -memory <glob>` | Declares an asynchronous FIFO memory (matched against the register name). A pattern that matches no cross-domain memory read gives SDC-W01 |
 
 Timing exceptions and physical commands (`set_false_path`, `set_multicycle_path`, delays, loads…) are accepted and reported with `SDC-I01` ("no effect on CDC"). An unknown command is an error in strict mode (`SDC-E02`) and a warning in lenient mode (`SDC-W03`).
 
@@ -544,7 +550,8 @@ Phase 2 runs on each surviving destination, in parallel.
 |---|---|---|
 | `nff` | Walk same-clock flops from Q to D through buffers and inverters. Inside the `min_sync_stages` window, fanout is S03 and an inverter is S04. An enable in the middle of the chain is U02. Fewer than 2 stages is U01, fewer than the minimum is S02 | `CDC-S01` (safe), S02, S03, S04, U01, U02 |
 | `lib_sync` | Declared stage count against the minimum | S01 or S02 |
-| `hold` | Walk back from the control signal, through destination-domain logic, to a same-domain flop chain (at most 6 flops) that ends at a recognised first stage fed from the source domain. Using a first stage directly as the control is rejected as metastable | `CDC-S05` (safe), or U02 |
+| `hold` | Walk back from the control signal, through destination-domain logic, to a same-domain flop chain (at most 6 flops) that ends at a recognised first stage fed from the source domain. Each leaf of the control is classified: a destination-domain flop, an input port or black-box output declared in the destination clock, or a source-domain register that is held like the data (only when the capture condition has an AND term that depends on the synchronized control and destination signals alone). Any other leaf rejects the capture, and the message names it. Using a first stage directly as the control is rejected as metastable | `CDC-S05` (safe, naming the synchronizer output), or U02 |
+| memory read | A capture with two or more crossing sources whose D cone has a mux selected by destination-domain signals is a read, never a synchronizer stage. It is safe as an asynchronous FIFO when all sources are bits of one memory in one domain and Gray-coded pointers are recognised in both directions (write side intersecting the memory's write logic, read side intersecting the read selects), or when the memory is declared with `q3_cdc_fifo`. Full/empty logic is not verified; the template is recorded as assumed | `CDC-S07` (safe, scheme `fifo`), or U01 |
 | `latch` | A latch receiver is unsafe | U02 |
 | logic before the first stage | Glitch decision (§8.2) | `CDC-G01`, or `SAFE_COMB` when proven |
 | several source domains | — | `CDC-M01` |
@@ -563,7 +570,7 @@ Phase 2 runs on each surviving destination, in parallel.
 |---|---|
 | `VIOLATION` | Any emitted rule other than S01 or S05 |
 | `SAFE_COMB` | Safe, and the cone's glitch freedom has a checked SAT proof |
-| `SAFE_STRUCT` | Safe by structure |
+| `SAFE_STRUCT` | Safe by structure (synchronizer, data-hold capture or asynchronous FIFO) |
 | `ASSUMED` | Quasi-static source (`CDC-Q01`) |
 
 **Technique: stable group IDs.** `group_id` hashes (source, destination, source domain, destination domain, rule) after replacing every index `[n]` with `[*]`. Every bit of a bus, and every replica of a generate loop or instance array, therefore shares one group, and fixing the root cause removes the whole group. The hash is the in-house 128-bit Q3H128, which is not cryptographic.
@@ -596,7 +603,8 @@ Phase 2 runs on each surviving destination, in parallel.
 - **Deassertion** is checked per (root, receiving clock set):
   - a port root deasserted asynchronously gives `RDC-A01`;
   - a reset generated by a flop in an asynchronous domain gives `RDC-A02` (error).
-- **Reset domain crossing** (`RDC-C01`) is a σ query seeded at elements with a reset. It reports a receiver that is not cleared by the source's reset. Pairs that are already asynchronous are left to the CDC rules.
+- **Reset domain crossing** (`RDC-C01`) is a σ query seeded at elements with a reset. It reports a receiver that is not cleared by the source's reset, once per (source register, receiver register) with the number of bit pairs in the message. Pairs that are already asynchronous are left to the CDC rules.
+- A resetless receiver is not reported when its capture control, evaluated in three-valued logic with every flop the reset clears or sets directly (through buffers and inverters) at its reset value, is definitely "no capture". This assumes that what such a store captures on the edge where the reset asserts is not relied on after reset. A source cleared through other logic, or a receiver without an enable, is always reported.
 
 ### 9.4 MTBF (`mtbf.rs`)
 
@@ -784,13 +792,13 @@ The top-level keys, in order:
 
 ### 12.4 Rule catalog
 
-There are 105 rules in 12 families, listed by `q3acdc rules`. A test checks that every emitted rule is in the catalog with the same severity.
+There are 110 rules in 12 families, listed by `q3acdc rules`. A test checks that every emitted rule is in the catalog with the same severity.
 
 | Family | Count | Family | Count |
 |---|---|---|---|
-| CDC | 18 | NET | 11 |
+| CDC | 19 | NET | 11 |
 | ACC | 30 | SDC | 8 |
-| HDL | 13 | CLK | 7 |
+| HDL | 17 | CLK | 7 |
 | RDC | 5 | LIB, INP | 4 each |
 | CON, MODEL | 2 each | RST | 1 |
 
@@ -850,8 +858,8 @@ q3_cdc_waive -rule <glob> [-from <glob>] [-to <glob>] [-objects <glob>] -reason 
 
 | Method | Scope |
 |---|---|
-| Unit tests | 113 tests in 43 suites, all passing |
-| Regression corpus | 66 cases (P0 C01–C36, P1 A/H/K/M/R/V/W/X), 69 manifests, each with expected findings, exit code and counts |
+| Unit tests | 130 tests in 43 suites, all passing |
+| Regression corpus | 82 cases (P0 C01–C36, P1 A/F/H/K/M/R/S/V/W/X), 97 manifests, each with expected findings, exit code and counts |
 | Thread determinism | The JSON report of every case is compared at 1 and 4 threads |
 | Slow oracle | A path-enumerating crossing oracle written from the definition must equal the engine on every corpus case and on 40 random netlists; taint, RDC and templates are checked too |
 | Mutants | Seeded synchronizer faults (one stage, logic before, logic between, inverter between, middle fanout, multiple sources, bypass) must each be caught: 28 of 28 |
@@ -987,7 +995,7 @@ Independent DRAT certification is a strong argument here: a "proven" verdict doe
 
 | Area | Limitation |
 |---|---|
-| RTL | Not supported: unpacked structs, unions, assignment patterns `'{…}`, `task`, `defparam`, generate `case`, `class`, `while`/`repeat`/`forever`/`fork`, declarations inside procedural blocks, `case inside`, interface arrays, virtual interfaces, and system functions other than `$signed`, `$unsigned`, `$clog2` and `$bits`. x/z literals lower to 0. Loops are capped at 65,536 iterations |
+| RTL | Not supported: unpacked structs, unions, multi-dimensional unpacked arrays, keyed or replicated assignment patterns (`'{0: a}`, `'{N{a}}`), overriding a parameter array from an instance, output/inout/ref function arguments, `task`, `defparam`, `class`, `while`/`repeat`/`forever`/`fork`/`break`/`continue`, `case inside`, interface arrays, virtual interfaces, and system functions other than `$signed`, `$unsigned`, `$clog2` and `$bits`. x/z literals lower to 0. Loops are capped at 65,536 iterations |
 | Netlist | Integer parameters only; no positional connections; no operators in `assign`; up to 100 errors per file |
 | Liberty | Bus, bundle and statetable cells, and clock gates without pin roles, are black boxes |
 | SDC | Timing exceptions have no CDC effect; a `proc` cannot redefine a built-in command (`SDC-W04`); no `catch`, `while` or arrays; periods assumed in ns; `set_case_analysis` takes 0/1 only |

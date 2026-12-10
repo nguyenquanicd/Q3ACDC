@@ -44,8 +44,13 @@ It reads RTL or gate-level netlists together with SDC constraints, and it keeps 
   - `always_ff`, `always_comb` and `always_latch`;
   - `logic`, packed structs, enums and packages;
   - interfaces with modports;
-  - generate blocks and parameter specialisation;
-  - functions, `inside`, and `+:`/`-:` part selects.
+  - generate `if`/`for`/`case` blocks and parameter specialisation;
+  - unpacked arrays `[N]` and constant parameter arrays with `'{...}` patterns;
+  - declarations inside procedural blocks, functions with `return`, typed loop variables (`int unsigned`…);
+  - size casts by any constant expression (`$bits(x)'(e)`, `(W+1)'(e)`), `inside`, and `+:`/`-:` part selects, including a variable base on the left-hand side;
+  - attributes with values, and elaboration tasks (`$error`, `$warning`…) in generate blocks.
+
+  Simulation-only code (`initial`, `always` without an event control, functions with `string` arguments that synthesizable code never calls) is left out with a warning instead of stopping the run. Set your synthesis define (for example `define "SYNTHESIS"`) so that wrappers take their synthesizable branch.
 
   A built-in preprocessor handles `` `define ``, `` `ifdef `` and `` `include ``. RTL is lowered to gates without dropping any named signal: each register bit becomes one flop that carries the bit's name.
 - **Gate-level netlists:** structural Verilog with a built-in primitive library (`q3_*`) or **Liberty** cells (`ff`, `latch`, integrated clock gates, combinational `function`s). Large netlists are parsed in parallel and streamed from disk.
@@ -61,17 +66,19 @@ It reads RTL or gate-level netlists together with SDC constraints, and it keeps 
   - `q3_cdc_static` for quasi-static signals;
   - `q3_cdc_input_domain`;
   - `q3_cdc_sync_cell` for library synchronizers;
+  - `q3_cdc_fifo -memory <glob>` to declare an asynchronous FIFO memory;
   - `q3_cdc_min_sync_stages`;
   - `q3_cdc_waive`.
 - **Third-party IP:** Accellera CDC/RDC 1.0 abstractions, consumed and produced.
 - **Hierarchical flow:** block models (`*.q3model`) let a parent design reuse an analysed block's interface logic.
 
-### Checks (105 rules in 12 families)
+### Checks (110 rules in 12 families)
 - **Crossing discovery:** a domain lattice gives every flop its clocks, with generated clocks, clock muxes, clock gates and case analysis taken into account. A fast bitset pass then keeps only destinations that a foreign domain can reach.
 - **Synchronizer recognition:** synchronizer schemes are written as tree patterns in a small rule language (`schemes.q3rules`) and compiled into a deterministic tree automaton. The built-in schemes are:
   - N-flop chains;
   - library synchronizer cells;
-  - data-hold capture (multi-cycle path / handshake), qualified by a synchronized control;
+  - data-hold capture (multi-cycle path / handshake), qualified by a synchronized control. The enable may also use destination-domain inputs (ports constrained to the destination clock) and held source registers gated by the same synchronized control;
+  - asynchronous FIFOs (`CDC-S07`): a memory written in one domain and read in another, recognised automatically when its pointers cross through Gray-coded synchronizers, or declared with `q3_cdc_fifo`. A memory read is never mistaken for a synchronizer stage;
   - latch capture.
 - **Structural faults:**
   - too few stages, or fanout or logic between stages (`CDC-S02…S04`);
@@ -85,7 +92,7 @@ It reads RTL or gate-level netlists together with SDC constraints, and it keeps 
   - asynchronous reset deassertion without a reset synchronizer (`RDC-A01/A02`);
   - reset synchronizer recognition (`RDC-S01`);
   - resets built from combinational logic (`RDC-G01`);
-  - reset domain crossings (`RDC-C01`).
+  - reset domain crossings (`RDC-C01`), reported once per (source register, receiver register) and not at all when the receiver cannot capture while the reset is asserted.
 - **MTBF:** each synchronizer gets an MTBF estimate, and a warning when it falls below the required minimum (`CDC-T01`).
 - **Input hygiene:** clocks used as data, derived clocks, inferred clocks, multi-driven nets, combinational loops, and inputs with no domain.
 
@@ -199,13 +206,13 @@ Milestones come from the roadmap in [docs/Q3ACDC_BRAINSTORM.md](docs/Q3ACDC_BRAI
 | 2M cells | peak memory 233 MB |
 | S-IR size | 74.8 bytes per cell at 1M, 76.8 at 10M (target ≤ 100) |
 | Determinism | Reports byte-identical with 1, 4 and 8 threads, and between Windows and Linux |
-| Tests | 113 tests in 43 suites, all passing; `cargo fmt` and `clippy -D warnings` clean |
-| Corpus | 66 cases with expected results: P0 C01–C36 and P1 (30 cases, including Accellera A01–A03) |
+| Tests | 130 tests in 43 suites, all passing; `cargo fmt` and `clippy -D warnings` clean |
+| Corpus | 82 cases (97 manifests) with expected results: P0 C01–C36 and P1 (46 cases, including Accellera A01–A03 and the regression cases for the 2026-12-10 issue report) |
 | Robustness | 28 of 28 seeded synchronizer mutants caught; metamorphic invariance under renaming and reordering; byte-level fuzzing of every corpus input |
 | Oracle | A slow, path-enumerating crossing oracle written from the definition agrees with the engine on every corpus case and on random netlists |
 | CI | GitHub Actions: lint, tests on Windows x86-64, Linux x86-64 and Linux arm64, a static musl build, and a cross-platform report comparison |
 
-**Known gaps in the SystemVerilog front end:** unpacked structs, unions, assignment patterns `'{...}`, `task`, `while`/`repeat` loops, interface arrays and virtual interfaces are not supported. Timing exceptions in SDC (`set_false_path` and similar) are accepted but have no effect on CDC.
+**Known gaps in the SystemVerilog front end:** unpacked structs, unions, multi-dimensional unpacked arrays, keyed or replicated assignment patterns (`'{0: a}`, `'{N{a}}`), `task`, `while`/`repeat`/`forever` loops, output/inout function arguments, interface arrays and virtual interfaces are not supported. Timing exceptions in SDC (`set_false_path` and similar) are accepted but have no effect on CDC.
 
 **Open items, both optional:**
 - **Publicly trusted signing.** Binaries are signed with a self-signed certificate. A certificate from a CA would make the signature trusted on other machines.
@@ -358,7 +365,7 @@ RDC-A01  warning  ...  asynchronous reset 'rst_n' is deasserted asynchronously t
 | Verdict | Meaning |
 |---|---|
 | `VIOLATION` | At least one error-level rule fired on the crossing |
-| `SAFE_STRUCT` | A recognised synchronizer, structurally correct |
+| `SAFE_STRUCT` | A recognised synchronizer or asynchronous FIFO, structurally correct |
 | `SAFE_COMB` | As above, and the logic in front of it is proven glitch-free by a certified SAT proof |
 | `ASSUMED` | Safe by a user assumption (`q3_cdc_static`) |
 
@@ -366,11 +373,11 @@ RDC-A01  warning  ...  asynchronous reset 'rst_n' is deasserted asynchronously t
 
 | Family | Count | Covers |
 |---|---|---|
-| `CDC` | 18 | Crossings, synchronizers, glitches, reconvergence, bus coherency (formal), MTBF |
+| `CDC` | 19 | Crossings, synchronizers, glitches, reconvergence, bus coherency (formal), MTBF |
 | `RDC` | 5 | Reset deassertion, reset synchronizers, reset domain crossings |
 | `CLK` / `RST` | 7 / 1 | Clock structure, derived and inferred clocks, reset domains |
 | `ACC` | 30 | Accellera CDC 1.0 abstractions and IP integration |
-| `HDL` | 13 | RTL front end |
+| `HDL` | 17 | RTL front end |
 | `NET` / `LIB` | 11 / 4 | Netlist and Liberty input, multi-drivers, loops |
 | `SDC` / `CON` | 8 / 2 | Constraints and waivers |
 | `INP` / `MODEL` | 4 / 2 | Manifest, files, block models |
