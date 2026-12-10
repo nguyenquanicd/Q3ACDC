@@ -1,0 +1,10 @@
+{ "exit_code": 0, "crossings": 1, "findings": [
+  { "rule": "CDC-S01", "objects": ["r_a[0]", "sy[0]"] },
+  { "rule": "NET-I01", "objects": ["r_a[1]"] },
+  { "rule": "NET-I01", "objects": ["r_a[2]"] },
+  { "rule": "NET-I01", "objects": ["r_a[3]"] },
+  { "rule": "NET-I01", "objects": ["r_a[4]"] },
+  { "rule": "NET-I01", "objects": ["r_a[5]"] },
+  { "rule": "NET-I01", "objects": ["r_a[6]"] },
+  { "rule": "NET-I01", "objects": ["r_a[7]"] }
+] }

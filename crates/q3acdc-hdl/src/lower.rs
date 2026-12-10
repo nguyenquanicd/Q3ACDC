@@ -7,6 +7,10 @@
 //! Arithmetic is lowered to real gates (ripple adders, comparators, barrel
 //! shifters, shift-add multipliers) so constants and mux selects propagate
 //! exactly; only `/`, `%` by a non-power-of-two are approximated (HDL-I01).
+//! Block-local variables are nets named `<block>.<name>` (an unnamed block
+//! is `$blk<line>`); a variable-base `+:`/`-:` on the left-hand side is a
+//! per-bit decoder; generate `case` is lowered like generate `if`.
+//! Simulation-only code is left out with a warning (HDL-W10, HDL-W11).
 
 use crate::ast::*;
 use crate::parse::num;
@@ -71,6 +75,8 @@ pub struct Ctx<'a> {
     pub diags: Vec<Diag>,
     /// `(* q3acdc_... *)` attributes collected with full hierarchical-free names: (module, signal, attr, value).
     pub attrs: Vec<(String, String, String, String)>,
+    /// Functions (by name and location) called from lowered code.
+    called: HashSet<(String, Loc)>,
 }
 
 #[derive(Clone, Debug)]
@@ -119,10 +125,22 @@ enum Mode {
     Comb,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Env {
     vals: BTreeMap<String, Vec<BV>>,
     blocking: HashSet<String>,
+    /// A `return` was executed (on the paths where this is 1).
+    done: B,
+}
+
+impl Default for Env {
+    fn default() -> Self {
+        Env {
+            vals: BTreeMap::new(),
+            blocking: HashSet::new(),
+            done: B::C0,
+        }
+    }
 }
 
 pub fn lower_design(
@@ -144,6 +162,7 @@ pub fn lower_design(
         stack: Vec::new(),
         diags: Vec::new(),
         attrs: Vec::new(),
+        called: HashSet::new(),
     };
     let mut order = Vec::new();
     for f in files {
@@ -170,7 +189,54 @@ pub fn lower_design(
     for name in order {
         cx.lower_module(&name, &[], &Loc::none());
     }
+    // simulation-only functions that nothing calls are left out (F10)
+    for f in files {
+        let items = f
+            .modules
+            .iter()
+            .chain(f.interfaces.iter())
+            .flat_map(|m| m.items.iter())
+            .chain(f.packages.iter().flat_map(|p| p.items.iter()));
+        for it in items {
+            let Item::Function(func) = it else { continue };
+            if cx.called.contains(&(func.name.clone(), func.loc)) {
+                continue;
+            }
+            let why = match func.errors.first() {
+                Some(e) => format!("not synthesizable ({})", e.message),
+                None if func.uses_string => "uses the simulation-only type 'string'".to_string(),
+                None => continue,
+            };
+            cx.diags.push(
+                Diag::warning(
+                    "HDL-W11",
+                    func.loc,
+                    format!(
+                        "function '{}' is never called and {why}: left out",
+                        func.name
+                    ),
+                )
+                .with_objects(vec![func.name.clone()]),
+            );
+        }
+    }
     (cx.out, cx.diags, cx.attrs)
+}
+
+/// A constant unpacked parameter array: element values by index
+/// `lo..=hi` (ascending), each `width` bits.
+#[derive(Clone, Debug)]
+struct CArray {
+    lo: i64,
+    width: usize,
+    vals: Vec<i128>,
+}
+
+impl CArray {
+    fn get(&self, idx: i128) -> Option<i128> {
+        let k = usize::try_from(idx - self.lo as i128).ok()?;
+        self.vals.get(k).copied()
+    }
 }
 
 impl<'a> Ctx<'a> {
@@ -205,6 +271,17 @@ impl<'a> Ctx<'a> {
             }
         }
         for p in &all_params {
+            if p.array.is_some() {
+                if !p.local && overrides.iter().any(|o| o.0 == p.name) {
+                    ml.err(
+                        "HDL-E02",
+                        at,
+                        format!("overriding parameter array '{}' is not supported", p.name),
+                    );
+                }
+                ml.param_array(p, p.name.clone());
+                continue;
+            }
             let ov = if p.local {
                 None
             } else {
@@ -282,6 +359,10 @@ struct ML<'c, 'a> {
     vtypes: HashMap<String, TypeInfo>,
     /// interface ports: port name -> expanded ports `name.sig` (modport order)
     iface_ports: HashMap<String, Vec<String>>,
+    /// constant unpacked parameter arrays (scoped names)
+    carrays: HashMap<String, CArray>,
+    /// result variables of the functions being lowered, innermost last
+    ret_stack: Vec<String>,
 }
 
 const MAX_LOOP: usize = 1 << 16;
@@ -314,6 +395,8 @@ impl<'c, 'a> ML<'c, 'a> {
             types: HashMap::new(),
             vtypes: HashMap::new(),
             iface_ports: HashMap::new(),
+            carrays: HashMap::new(),
+            ret_stack: Vec::new(),
         }
     }
 
@@ -340,6 +423,11 @@ impl<'c, 'a> ML<'c, 'a> {
             _ => None,
         }));
         for p in all {
+            if p.array.is_some() {
+                let k = self.scoped(&p.name);
+                self.param_array(p, k);
+                continue;
+            }
             let ov = (!p.local)
                 .then(|| overrides.iter().find(|o| o.0 == p.name).map(|o| o.1))
                 .flatten();
@@ -512,6 +600,12 @@ impl<'c, 'a> ML<'c, 'a> {
             let mut local: Vec<String> = Vec::new();
             for it in &pk.items {
                 match it {
+                    Item::Param(p) if p.array.is_some() => {
+                        self.param_array(p, p.name.clone());
+                        let a = self.carrays[&p.name].clone();
+                        self.carrays.insert(format!("{pfx}{}", p.name), a);
+                        local.push(p.name.clone());
+                    }
                     Item::Param(p) => {
                         let v = self.const_eval(&p.value).unwrap_or(0);
                         let w = self.param_width(&p.range);
@@ -549,6 +643,7 @@ impl<'c, 'a> ML<'c, 'a> {
             for n in local {
                 self.consts.remove(&n);
                 self.types.remove(&n);
+                self.carrays.remove(&n);
             }
         }
         let imports = self.m.imports.clone();
@@ -569,6 +664,12 @@ impl<'c, 'a> ML<'c, 'a> {
                 .filter_map(|(k, v)| pick(k).map(|m| (m, *v)))
                 .collect();
             self.consts.extend(cs);
+            let ca: Vec<(String, CArray)> = self
+                .carrays
+                .iter()
+                .filter_map(|(k, v)| pick(k).map(|m| (m, v.clone())))
+                .collect();
+            self.carrays.extend(ca);
             let ts: Vec<(String, TypeInfo)> = self
                 .types
                 .iter()
@@ -592,6 +693,201 @@ impl<'c, 'a> ML<'c, 'a> {
             },
             None => 32,
         }
+    }
+
+    /// Evaluate an unpacked parameter array `P [lo:hi] = '{a, b, ...}` (or
+    /// `'{default: v}`) into `carrays[key]`.
+    fn param_array(&mut self, p: &ParamDecl, key: String) {
+        let Some((a, b)) = self.eval_range(&p.array, &p.loc) else {
+            return;
+        };
+        let width = self.param_width(&p.range);
+        let (lo, hi) = (a.min(b), a.max(b));
+        let n = (hi - lo) as usize + 1;
+        if n > 1 << 20 {
+            self.err(
+                "HDL-E05",
+                &p.loc,
+                format!("parameter array '{}' is too large", p.name),
+            );
+            return;
+        }
+        let mut vals = vec![0i128; n];
+        let mask = |v: i128| {
+            if width >= 127 {
+                v
+            } else {
+                v & ((1i128 << width) - 1)
+            }
+        };
+        match &p.value {
+            Expr::Pattern(items, def, l) => {
+                if let Some(d) = def {
+                    match self.const_eval(d) {
+                        Some(v) => vals.iter_mut().for_each(|x| *x = mask(v)),
+                        None => self.err("HDL-E05", l, "parameter value must be constant"),
+                    }
+                }
+                if !items.is_empty() && items.len() != n {
+                    self.err(
+                        "HDL-E05",
+                        l,
+                        format!(
+                            "assignment pattern has {} item(s) but parameter array '{}' has {n}",
+                            items.len(),
+                            p.name
+                        ),
+                    );
+                }
+                // the first item goes to the left bound of the declared range
+                for (k, it) in items.iter().enumerate().take(n) {
+                    let idx = if a <= b { a + k as i64 } else { a - k as i64 };
+                    match self.const_eval(it) {
+                        Some(v) => vals[(idx - lo) as usize] = mask(v),
+                        None => self.err("HDL-E05", it.loc(), "parameter value must be constant"),
+                    }
+                }
+            }
+            e => self.err(
+                "HDL-E02",
+                e.loc(),
+                format!(
+                    "parameter array '{}' needs an assignment pattern '{{...}}'",
+                    p.name
+                ),
+            ),
+        }
+        self.carrays.insert(key, CArray { lo, width, vals });
+    }
+
+    fn resolve_carray(&self, n: &str) -> Option<&CArray> {
+        if self.resolve(n).is_some() {
+            return None;
+        }
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|s| self.carrays.get(&format!("{s}{n}")))
+    }
+
+    /// Element `T[i]` of a constant parameter array: bits (LSB-first),
+    /// a mux over the elements when `i` is not constant.
+    fn carray_read(
+        &mut self,
+        a: &CArray,
+        i: &Expr,
+        env: &mut Option<(&mut Env, Mode)>,
+        l: &Loc,
+    ) -> Vec<B> {
+        let bits = |v: i128| -> Vec<B> {
+            (0..a.width.max(1))
+                .map(|k| {
+                    if k < 127 && (v >> k) & 1 == 1 {
+                        B::C1
+                    } else {
+                        B::C0
+                    }
+                })
+                .collect()
+        };
+        if let Some(k) = self.const_eval(i) {
+            return bits(a.get(k).unwrap_or(0));
+        }
+        let iw = self.self_width(i).max(1);
+        let iv = self.ex(i, iw, env);
+        let mut out = vec![B::C0; a.width.max(1)];
+        for (k, v) in a.vals.iter().enumerate() {
+            let idx = a.lo + k as i64;
+            if idx < 0 || (iw < 63 && idx >= 1i64 << iw) {
+                continue;
+            }
+            let kv: Vec<B> = (0..iw)
+                .map(|j| if (idx >> j) & 1 == 1 { B::C1 } else { B::C0 })
+                .collect();
+            let hit = self.eq(&iv, &kv, l);
+            let wv = bits(*v);
+            out = (0..out.len())
+                .map(|b| self.mux(hit, out[b], wv[b], l))
+                .collect();
+        }
+        out
+    }
+
+    /// Width of a function result.
+    fn func_width(&mut self, func: &Function) -> (Option<(i64, i64)>, usize, bool) {
+        if let Some(t) = &func.ty {
+            let pfx = self.scoped("");
+            let ti = self.resolve_type(t, &func.loc, &pfx);
+            let r = (ti.width > 1).then(|| (ti.width as i64 - 1, 0));
+            return (r, ti.width.max(1), ti.signed);
+        }
+        let r = self.eval_range(&func.range, &func.loc);
+        let w = r
+            .map(|(x, y)| (x - y).unsigned_abs() as usize + 1)
+            .unwrap_or(1);
+        (r, w, false)
+    }
+
+    /// Range, width and signedness of a function argument or local.
+    fn decl_shape(&mut self, d: &VarDecl) -> (Option<(i64, i64)>, usize, bool) {
+        if let Some(t) = &d.ty {
+            let pfx = self.scoped("");
+            let ti = self.resolve_type(t, &d.loc, &pfx);
+            let r = (ti.width > 1).then(|| (ti.width as i64 - 1, 0));
+            return (r, ti.width.max(1), d.signed || ti.signed);
+        }
+        let r = self.eval_range(&d.range, &d.loc);
+        let w = r
+            .map(|(x, y)| (x - y).unsigned_abs() as usize + 1)
+            .unwrap_or(1);
+        (r, w, d.signed)
+    }
+
+    /// Text of an elaboration task `$error("fmt %0d", x)` (§20.11).
+    fn elab_message(&mut self, name: &str, args: &[Expr]) -> String {
+        let mut args: Vec<&Expr> = args.iter().collect();
+        if name == "$fatal" && args.first().is_some_and(|a| !matches!(a, Expr::Str(..))) {
+            args.remove(0); // finish number
+        }
+        let Some(Expr::Str(fmt, _)) = args.first().copied() else {
+            return format!("{name} in a generate block");
+        };
+        let fmt = fmt.clone();
+        let mut rest = args[1..].iter();
+        let mut out = String::new();
+        let mut ch = fmt.chars().peekable();
+        while let Some(c) = ch.next() {
+            if c != '%' {
+                out.push(c);
+                continue;
+            }
+            let mut spec = String::new();
+            while let Some(&d) = ch.peek() {
+                ch.next();
+                if d.is_ascii_digit() {
+                    continue;
+                }
+                spec.push(d.to_ascii_lowercase());
+                break;
+            }
+            match spec.as_str() {
+                "%" => out.push('%'),
+                "m" => out.push_str(self.m.name.as_str()),
+                _ => {
+                    let v = rest.next().map(|e| match e {
+                        Expr::Str(s, _) => Some(s.clone()),
+                        e => self.const_eval(e).map(|v| match spec.as_str() {
+                            "h" | "x" => format!("{v:x}"),
+                            "b" => format!("{v:b}"),
+                            "o" => format!("{v:o}"),
+                            _ => v.to_string(),
+                        }),
+                    });
+                    out.push_str(&v.flatten().unwrap_or_else(|| "?".into()));
+                }
+            }
+        }
+        out
     }
 
     fn lookup_type(&self, n: &str) -> Option<TypeInfo> {
@@ -618,6 +914,11 @@ impl<'c, 'a> ML<'c, 'a> {
             TypeSpec::Named(n, dims, nl_) => {
                 let base = match self.lookup_type(n) {
                     Some(b) => b,
+                    // simulation-only `string`: a byte placeholder
+                    None if n == "string" => TypeInfo {
+                        width: 8,
+                        ..TypeInfo::default()
+                    },
                     None => {
                         self.err("HDL-E01", nl_, format!("unknown type '{n}'"));
                         TypeInfo {
@@ -935,6 +1236,12 @@ impl<'c, 'a> ML<'c, 'a> {
                     self.iface_instance(i, ifc, decl_pass);
                 }
                 Item::Var(v) if decl_pass => self.declare(v),
+                Item::Param(p) if decl_pass && p.array.is_some() => {
+                    if p.local || self.scopes.len() > 1 {
+                        let k = self.scoped(&p.name);
+                        self.param_array(p, k);
+                    }
+                }
                 Item::Param(p) if decl_pass => {
                     // body localparams that depend on others: evaluate in order (module params were pre-evaluated)
                     if p.local || self.scopes.len() > 1 {
@@ -1027,6 +1334,44 @@ impl<'c, 'a> ML<'c, 'a> {
                 }
                 Item::GenBlock { label, items } if !decl_pass => {
                     self.gen_scope(label.clone(), items)
+                }
+                Item::GenCase { sel, items, loc } if !decl_pass => {
+                    let Some(v) = self.const_eval(sel) else {
+                        self.err("HDL-E05", loc, "generate case expression must be constant");
+                        continue;
+                    };
+                    // the first item with a matching label, else the default
+                    let mut pick = None;
+                    'find: for it in items {
+                        for lab in &it.labels {
+                            match self.const_eval(lab) {
+                                Some(x) if x == v => {
+                                    pick = Some(it);
+                                    break 'find;
+                                }
+                                Some(_) => {}
+                                None => {
+                                    self.err(
+                                        "HDL-E05",
+                                        lab.loc(),
+                                        "generate case item must be constant",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    let pick = pick.or_else(|| items.iter().find(|i| i.labels.is_empty()));
+                    if let Some(it) = pick {
+                        self.gen_scope(it.label.clone(), &it.items);
+                    }
+                }
+                Item::ElabTask { name, args, loc } if !decl_pass => {
+                    let msg = self.elab_message(name, args);
+                    match name.as_str() {
+                        "$fatal" | "$error" => self.err("HDL-E05", loc, format!("{name}: {msg}")),
+                        "$warning" => self.warn("HDL-W09", loc, msg, vec![]),
+                        _ => self.cx.diags.push(Diag::info("HDL-I02", *loc, msg)),
+                    }
                 }
                 _ => {}
             }
@@ -1529,6 +1874,23 @@ impl<'c, 'a> ML<'c, 'a> {
             Expr::Call(f, args, _) if f == "$signed" || f == "$unsigned" => {
                 self.const_eval(args.first()?)?
             }
+            Expr::Call(f, args, _) if f == "$bits" => {
+                let a = args.first()?;
+                if let Expr::Id(n, _) = a
+                    && self.resolve(n).is_none()
+                    && self.resolve_const(n).is_none()
+                    && let Some(t) = self.lookup_type(n)
+                {
+                    return Some(t.width as i128);
+                }
+                self.self_width(a) as i128
+            }
+            Expr::Index(b, i, _) if matches!(&**b, Expr::Id(n, _) if self.resolve_carray(n).is_some()) =>
+            {
+                let Expr::Id(n, _) = &**b else { return None };
+                let a = self.resolve_carray(n)?.clone();
+                a.get(self.const_eval(i)?)?
+            }
             Expr::Concat(v, _) => {
                 let mut acc: i128 = 0;
                 for e in v {
@@ -1585,6 +1947,11 @@ impl<'c, 'a> ML<'c, 'a> {
                 {
                     return self.vars[&f].width;
                 }
+                if let Expr::Id(n, _) = &**b
+                    && let Some(a) = self.resolve_carray(n)
+                {
+                    return a.width;
+                }
                 1
             }
             Expr::Range(_, a, b, _) => match (self.const_eval(a), self.const_eval(b)) {
@@ -1611,16 +1978,17 @@ impl<'c, 'a> ML<'c, 'a> {
                 "$signed" | "$unsigned" => args.first().map(|a| self.self_width(a)).unwrap_or(1),
                 "$clog2" | "$bits" => 32,
                 _ => match self.funcs.get(f).copied() {
-                    Some(func) => self
-                        .eval_range(&func.range, &func.loc)
-                        .map(|(a, b)| (a - b).unsigned_abs() as usize + 1)
-                        .unwrap_or(1),
+                    Some(func) => self.func_width(func).1,
                     None => 1,
                 },
             },
             Expr::Str(s, _) => s.len() * 8,
             Expr::Cast(n, _, _) => self.const_eval(n).unwrap_or(1).max(1) as usize,
             Expr::Member(..) => 1,
+            Expr::Pattern(v, d, _) => match d {
+                Some(d) if v.is_empty() => self.self_width(d),
+                _ => v.iter().map(|x| self.self_width(x)).sum(),
+            },
         }
     }
 
@@ -1690,6 +2058,33 @@ impl<'c, 'a> ML<'c, 'a> {
             }
             Expr::Fill(c, _) => vec![if *c == b'1' { B::C1 } else { B::C0 }; w],
             Expr::Str(..) | Expr::Member(..) | Expr::Cast(..) => vec![B::C0; w],
+            Expr::Pattern(v, d, _) => {
+                if v.is_empty() {
+                    // '{default: x}: x repeated over the target
+                    let Some(d) = d else {
+                        return vec![B::C0; w];
+                    };
+                    let dw = self.self_width(d).max(1);
+                    if !w.is_multiple_of(dw) {
+                        return self.ex(d, w, env);
+                    }
+                    let one = self.ex(d, dw, env);
+                    return (0..w).map(|i| one[i % dw]).collect();
+                }
+                // positional items: one element each, the first most significant
+                let ew = if w.is_multiple_of(v.len()) {
+                    Some(w / v.len())
+                } else {
+                    None
+                };
+                let mut out = Vec::new();
+                for x in v.iter().rev() {
+                    let xw = ew.unwrap_or_else(|| self.self_width(x));
+                    out.extend(self.ex(x, xw, env));
+                }
+                out.truncate(w);
+                self.extend(out, w, false)
+            }
             Expr::Id(n, _) => {
                 if let Some(full) = self.resolve(n) {
                     if self.vars[&full].array.is_some() {
@@ -2115,6 +2510,22 @@ impl<'c, 'a> ML<'c, 'a> {
                     self.err("HDL-E05", l, format!("function '{f}' is not defined"));
                     return vec![B::C0; w];
                 };
+                let first_call = self.cx.called.insert((func.name.clone(), func.loc));
+                if !func.errors.is_empty() {
+                    // syntax errors of a function are reported once it is used
+                    if first_call {
+                        self.cx.diags.extend(func.errors.iter().cloned());
+                    }
+                    return vec![B::C0; w];
+                }
+                if func.uses_string {
+                    self.err(
+                        "HDL-E02",
+                        l,
+                        format!("function '{f}' uses the simulation-only type 'string'"),
+                    );
+                    return vec![B::C0; w];
+                }
                 if self.func_depth > 16 {
                     self.err(
                         "HDL-E05",
@@ -2134,35 +2545,29 @@ impl<'c, 'a> ML<'c, 'a> {
                 // evaluate arguments in the caller context
                 let mut argv = Vec::new();
                 for (a, inp) in args.iter().zip(&func.inputs) {
-                    let r = self.eval_range(&inp.range, &inp.loc);
-                    let iw = r
-                        .map(|(x, y)| (x - y).unsigned_abs() as usize + 1)
-                        .unwrap_or(1);
-                    argv.push((inp, r, iw, self.ex(a, iw, env)));
+                    let (r, iw, sg) = self.decl_shape(inp);
+                    argv.push((inp, r, iw, sg, self.ex(a, iw, env)));
                 }
                 // function scope: temporaries named `<f>.<var>` shadowing via a private scope
                 self.func_depth += 1;
                 let pfx = format!("{}{}$f{}.", self.scopes.last().unwrap(), f, self.func_depth);
                 self.scopes.push(pfx.clone());
                 let mut fenv = Env::default();
-                let fr = self.eval_range(&func.range, &func.loc);
-                let fw = fr
-                    .map(|(x, y)| (x - y).unsigned_abs() as usize + 1)
-                    .unwrap_or(1);
+                let (fr, fw, fsigned) = self.func_width(func);
                 self.vars.insert(
                     format!("{pfx}{f}"),
                     Var {
                         range: fr,
                         width: fw,
                         dir: None,
-                        signed: false,
+                        signed: fsigned,
                         array: None,
                         bits: None,
                         loc: func.loc,
                         temp: true,
                     },
                 );
-                for (inp, r, iw, bits) in argv {
+                for (inp, r, iw, sg, bits) in argv {
                     let k = format!("{pfx}{}", inp.name);
                     self.vars.insert(
                         k.clone(),
@@ -2170,7 +2575,7 @@ impl<'c, 'a> ML<'c, 'a> {
                             range: r,
                             width: iw,
                             dir: None,
-                            signed: inp.signed,
+                            signed: sg,
                             array: None,
                             bits: None,
                             loc: inp.loc,
@@ -2182,17 +2587,14 @@ impl<'c, 'a> ML<'c, 'a> {
                     fenv.blocking.insert(k);
                 }
                 for lv in &func.locals {
-                    let r = self.eval_range(&lv.range, &lv.loc);
-                    let lw = r
-                        .map(|(x, y)| (x - y).unsigned_abs() as usize + 1)
-                        .unwrap_or(1);
+                    let (r, lw, sg) = self.decl_shape(lv);
                     self.vars.insert(
                         format!("{pfx}{}", lv.name),
                         Var {
                             range: r,
                             width: lw,
                             dir: None,
-                            signed: lv.signed,
+                            signed: sg,
                             array: None,
                             bits: None,
                             loc: lv.loc,
@@ -2201,7 +2603,9 @@ impl<'c, 'a> ML<'c, 'a> {
                     );
                 }
                 let saved_owner = self.owner.clone();
+                self.ret_stack.push(format!("{pfx}{f}"));
                 self.exec(&func.body, &mut fenv, Mode::Comb);
+                self.ret_stack.pop();
                 let rk = format!("{pfx}{f}");
                 let res = self.materialize(&rk, &fenv);
                 // drop function temporaries
@@ -2329,6 +2733,11 @@ impl<'c, 'a> ML<'c, 'a> {
             }
             Expr::Index(inner, i, _) => {
                 if let Expr::Id(n, _) = &**inner
+                    && let Some(a) = self.resolve_carray(n).cloned()
+                {
+                    return Some((String::new(), self.carray_read(&a, i, env, l)));
+                }
+                if let Expr::Id(n, _) = &**inner
                     && let Some(full) = self.resolve(n)
                     && self.vars[&full].array.is_some()
                 {
@@ -2387,6 +2796,12 @@ impl<'c, 'a> ML<'c, 'a> {
         env: &mut Option<(&mut Env, Mode)>,
         l: &Loc,
     ) -> Vec<B> {
+        // element of a constant parameter array?
+        if let Expr::Id(n, _) = b
+            && let Some(a) = self.resolve_carray(n).cloned()
+        {
+            return self.carray_read(&a, i, env, l);
+        }
         // memory word?
         if let Expr::Id(n, _) = b
             && let Some(full) = self.resolve(n)
@@ -2562,13 +2977,12 @@ impl<'c, 'a> ML<'c, 'a> {
                 self.range_targets(b, hi as i64, lo as i64, &l)
             }
             Expr::Part(b, base, width, up, _) => {
-                let (Some(bv), Some(pw)) = (self.const_eval(base), self.const_eval(width)) else {
-                    self.err(
-                        "HDL-E02",
-                        &l,
-                        "indexed part-select with a variable base on the left-hand side",
-                    );
+                let Some(pw) = self.const_eval(width) else {
+                    self.err("HDL-E05", &l, "indexed part-select width must be constant");
                     return None;
+                };
+                let Some(bv) = self.const_eval(base) else {
+                    return self.part_decoder(b, base, pw.max(1) as usize, *up, env, &l);
                 };
                 let (hi, lo) = if *up {
                     (bv as i64 + pw as i64 - 1, bv as i64)
@@ -2582,6 +2996,49 @@ impl<'c, 'a> ML<'c, 'a> {
                 None
             }
         }
+    }
+
+    /// `v[base +: pw]` / `v[base -: pw]` with a variable base on the left
+    /// side: each select bit may land on several bits of `v`, each under
+    /// `base == k` (a decoder, as synthesis builds it).
+    fn part_decoder(
+        &mut self,
+        b: &Expr,
+        base: &Expr,
+        pw: usize,
+        up: bool,
+        env: &mut Option<(&mut Env, Mode)>,
+        l: &Loc,
+    ) -> Option<Targets> {
+        let (full, _) = self.lv_base(b, l)?;
+        let var = self.vars[&full].clone();
+        let desc = var.range.map(|(m, ls)| m >= ls).unwrap_or(true);
+        let bw = self.self_width(base).clamp(1, 62);
+        let bvv = self.ex(base, bw, env);
+        let mut out: Targets = vec![Vec::new(); pw];
+        for p in 0..var.width {
+            let idx = var.pos_to_index(p).unwrap_or(p as i64);
+            for (j, alts) in out.iter_mut().enumerate() {
+                let j = j as i64;
+                let n = pw as i64;
+                // base value that puts select bit j (LSB-first) on index idx
+                let want = match (up, desc) {
+                    (true, true) => idx - j,
+                    (true, false) => idx - n + 1 + j,
+                    (false, true) => idx + n - 1 - j,
+                    (false, false) => idx + j,
+                };
+                if want < 0 || want >= 1i64 << bw {
+                    continue;
+                }
+                let kv: Vec<B> = (0..bw)
+                    .map(|k| if (want >> k) & 1 == 1 { B::C1 } else { B::C0 })
+                    .collect();
+                let hit = self.eq(&bvv, &kv, l);
+                alts.push((full.clone(), p, Some(hit)));
+            }
+        }
+        Some(out)
     }
 
     fn lv_base(&mut self, b: &Expr, l: &Loc) -> Option<(String, ())> {
@@ -2674,13 +3131,84 @@ impl<'c, 'a> ML<'c, 'a> {
     }
 
     // ------------------------------------------------------------ procedural blocks
+    /// Execute `x` unless a `return` already left the function: under a
+    /// conditional `return`, its effect is kept only where none happened.
+    fn exec_guarded(&mut self, x: &Stmt, env: &mut Env, mode: Mode) {
+        match env.done {
+            B::C1 => {}
+            B::C0 => self.exec(x, env, mode),
+            c => {
+                let before = env.clone();
+                self.exec(x, env, mode);
+                let after = std::mem::take(env);
+                let mut out = before.clone();
+                self.join(c, before, after, &mut out, &Loc::none());
+                *env = out;
+            }
+        }
+    }
+
     fn exec(&mut self, s: &Stmt, env: &mut Env, mode: Mode) {
         match s {
             Stmt::Null => {}
-            Stmt::Block(_, v) => {
-                for x in v {
-                    self.exec(x, env, mode);
+            Stmt::Block(label, v) => {
+                // a block with declarations is a scope `<label>.` (`$blk<line>.`)
+                let scope = v.iter().find_map(|x| match x {
+                    Stmt::Decl(d) => Some(match label {
+                        Some(l) => l.clone(),
+                        None => format!("$blk{}", d.loc.line),
+                    }),
+                    _ => None,
+                });
+                if let Some(sc) = &scope {
+                    let pfx = format!("{}{sc}.", self.scopes.last().unwrap());
+                    self.scopes.push(pfx);
                 }
+                for x in v {
+                    self.exec_guarded(x, env, mode);
+                }
+                if scope.is_some() {
+                    self.scopes.pop();
+                }
+            }
+            Stmt::Decl(d) => {
+                let full = self.scoped(&d.name);
+                if !self.vars.contains_key(&full) {
+                    self.declare(d);
+                }
+                if self.func_depth > 0
+                    && let Some(v) = self.vars.get_mut(&full)
+                {
+                    v.temp = true;
+                }
+                if let Some(init) = &d.init {
+                    let a =
+                        Stmt::Assign(true, Expr::Id(d.name.clone(), d.loc), init.clone(), d.loc);
+                    self.exec(&a, env, mode);
+                }
+            }
+            Stmt::Return(e, loc) => {
+                let Some(rv) = self.ret_stack.last().cloned() else {
+                    self.err("HDL-E02", loc, "'return' outside a function");
+                    return;
+                };
+                if let Some(e) = e {
+                    let w = self.vars[&rv].width;
+                    let v = {
+                        let mut en = Some((&mut *env, mode));
+                        self.ex(e, w, &mut en)
+                    };
+                    let width = v.len();
+                    let entry = env
+                        .vals
+                        .entry(rv.clone())
+                        .or_insert_with(|| vec![BV::Hold; width]);
+                    for (i, b) in v.into_iter().enumerate() {
+                        entry[i] = BV::Load(b);
+                    }
+                    env.blocking.insert(rv);
+                }
+                env.done = B::C1;
             }
             Stmt::Assign(blocking, lhs, rhs, loc) => {
                 let tg = {
@@ -2841,7 +3369,10 @@ impl<'c, 'a> ML<'c, 'a> {
                         self.err("HDL-E05", loc, "for loop does not terminate");
                         break;
                     }
-                    self.exec(body, env, mode);
+                    self.exec_guarded(body, env, mode);
+                    if env.done == B::C1 {
+                        break;
+                    }
                     self.consts.insert(key.clone(), (i, 32));
                     match self.const_eval(sv) {
                         Some(v) => i = v,
@@ -2956,6 +3487,7 @@ impl<'c, 'a> ML<'c, 'a> {
         }
         out.blocking.extend(t.blocking);
         out.blocking.extend(e.blocking);
+        out.done = self.mux(c, e.done, t.done, l);
     }
 
     fn first_target(s: &Stmt) -> Option<&Expr> {
@@ -2967,7 +3499,7 @@ impl<'c, 'a> ML<'c, 'a> {
             }
             Stmt::Case(_, _, items, _) => items.iter().find_map(|i| Self::first_target(&i.body)),
             Stmt::For(_, _, _, b, _) => Self::first_target(b),
-            Stmt::Null => None,
+            Stmt::Null | Stmt::Decl(_) | Stmt::Return(..) => None,
         }
     }
 
@@ -3504,7 +4036,7 @@ fn iface_sig_driven(cx: &Ctx, m: &RtlModule, port: &str, sig: &str, depth: usize
             Stmt::Case(_, _, items, _) => items.iter().any(|i| stmt(&i.body, port, sig)),
             Stmt::Assign(_, l, _, _) => is_sig(l, port, sig),
             Stmt::For(a, _, b, c, _) => [a, b, c].iter().any(|x| stmt(x, port, sig)),
-            Stmt::Null => false,
+            Stmt::Null | Stmt::Decl(_) | Stmt::Return(..) => false,
         }
     }
     fn child_port<'m>(c: &'m RtlModule, pin: &Option<String>, k: usize) -> Option<&'m VarDecl> {
@@ -3529,6 +4061,9 @@ fn iface_sig_driven(cx: &Ctx, m: &RtlModule, port: &str, sig: &str, depth: usize
                 else_items,
                 ..
             } => items(cx, then_items, port, sig, depth) || items(cx, else_items, port, sig, depth),
+            Item::GenCase { items: v, .. } => {
+                v.iter().any(|i| items(cx, &i.items, port, sig, depth))
+            }
             Item::Inst(inst) => {
                 let Some(c) = cx.rtl.get(&inst.type_name) else {
                     return false;

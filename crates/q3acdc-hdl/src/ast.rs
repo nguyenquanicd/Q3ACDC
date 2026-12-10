@@ -34,6 +34,9 @@ pub enum Expr {
     Member(Box<Expr>, String, Loc),
     /// SV size cast `N'(e)`: (width, expression).
     Cast(Box<Expr>, Box<Expr>, Loc),
+    /// SV assignment pattern `'{a, b, ...}` (positional items) or
+    /// `'{default: x}` (the default value).
+    Pattern(Vec<Expr>, Option<Box<Expr>>, Loc),
 }
 
 /// A SystemVerilog data type (packed only).
@@ -72,7 +75,8 @@ impl Expr {
             | Expr::Call(_, _, loc)
             | Expr::Str(_, loc)
             | Expr::Member(_, _, loc)
-            | Expr::Cast(_, _, loc) => loc,
+            | Expr::Cast(_, _, loc)
+            | Expr::Pattern(_, _, loc) => loc,
         }
     }
     /// Root identifier of an lvalue-like expression.
@@ -114,6 +118,8 @@ pub struct VarDecl {
 pub struct ParamDecl {
     pub name: String,
     pub range: Option<(Expr, Expr)>,
+    /// Unpacked dimension of a parameter array `P [lo:hi]` (`[N]` = `[0:N-1]`).
+    pub array: Option<(Expr, Expr)>,
     pub value: Expr,
     /// localparam: not overridable.
     pub local: bool,
@@ -163,6 +169,10 @@ pub enum Stmt {
     /// blocking?, lhs, rhs
     Assign(bool, Expr, Expr, Loc),
     For(Box<Stmt>, Expr, Box<Stmt>, Box<Stmt>, Loc),
+    /// Block-local variable declaration (at the start of a `begin ... end`).
+    Decl(Box<VarDecl>),
+    /// `return [expr];` inside a function.
+    Return(Option<Expr>, Loc),
     /// Statements with no hardware meaning ($display, delays, ...).
     Null,
 }
@@ -190,10 +200,25 @@ pub struct Inst {
 pub struct Function {
     pub name: String,
     pub range: Option<(Expr, Expr)>,
+    /// SV return type (`int unsigned`, a typedef name, ...); when set it gives the width.
+    pub ty: Option<TypeSpec>,
     pub inputs: Vec<VarDecl>,
     pub locals: Vec<VarDecl>,
     pub body: Stmt,
     pub loc: Loc,
+    /// Syntax errors found in the body: reported only when the function is
+    /// called; a function that is never called is left out (HDL-W11).
+    pub errors: Vec<q3acdc_text::Diag>,
+    /// Uses a `string` argument, local or return type (simulation only).
+    pub uses_string: bool,
+}
+
+/// One branch of a generate `case`: labels (empty = default) and its block.
+#[derive(Clone, Debug)]
+pub struct GenCaseItem {
+    pub labels: Vec<Expr>,
+    pub label: Option<String>,
+    pub items: Vec<Item>,
 }
 
 #[derive(Clone, Debug)]
@@ -223,6 +248,18 @@ pub enum Item {
     GenBlock {
         label: Option<String>,
         items: Vec<Item>,
+    },
+    /// Generate `case (sel) ... endcase` (IEEE 1800-2017 §27.5).
+    GenCase {
+        sel: Expr,
+        items: Vec<GenCaseItem>,
+        loc: Loc,
+    },
+    /// Elaboration system task `$fatal/$error/$warning/$info(...)` (§20.11).
+    ElabTask {
+        name: String,
+        args: Vec<Expr>,
+        loc: Loc,
     },
     Function(Function),
     Typedef(String, TypeSpec, Loc),
