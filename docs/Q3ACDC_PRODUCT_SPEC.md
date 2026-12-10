@@ -363,8 +363,13 @@ Verification constructs (`initial`, `assert`, `property`, `specify`…) are skip
 
 **Tcl subset:**
 - words in braces, quotes, `$var` and `[cmd]`, with backslash escapes;
-- `set`, `unset`, `expr`, `if`, `foreach`, `list`, `concat`, `llength`, `lindex`;
-- no `proc`; nesting is limited to 200.
+- `set`, `unset`, `expr` (with `!`, `&&`, `||`), `if`, `foreach`, `list`, `concat`, `llength`, `lindex`;
+- `proc name {params} {body}` with default values `{p default}` and a last `args` parameter; each call has its own variable frame, and `return ?value?` ends it. Errors inside a proc body are located in the file and line that define them;
+- `upvar ?level? other local …` (`#N` absolute, `N` frames up, default 1), `global name …`, `$::name`, `info exists`, `info procs`, `info commands`;
+- `error message` raises a Tcl error reported as `SDC-E03` with the message, at the `error` command. Like every Tcl error (`SDC-E01`), it stops the current file, as `source` would; later files still run. Variables and procs carry over between files;
+- a `proc` named after a built-in Tcl, SDC or `q3_cdc_*` command is refused with `SDC-W04` and the built-in stays in effect; redefining a user proc replaces it;
+- `return` at file level ends the file quietly;
+- nesting (braces, `[cmd]` and proc calls together) is limited to 200, and one run evaluates at most 20,000,000 commands; beyond either limit the file stops with `SDC-E01`.
 
 **Object queries.** `get_ports/pins/nets/cells` go through the `ObjectDb` trait, which the S-IR implements; `get_clocks` matches defined clocks. Results are sorted and de-duplicated. A pattern that matches nothing gives `SDC-W01`.
 
@@ -779,12 +784,12 @@ The top-level keys, in order:
 
 ### 12.4 Rule catalog
 
-There are 104 rules in 12 families, listed by `q3acdc rules`. A test checks that every emitted rule is in the catalog with the same severity.
+There are 105 rules in 12 families, listed by `q3acdc rules`. A test checks that every emitted rule is in the catalog with the same severity.
 
 | Family | Count | Family | Count |
 |---|---|---|---|
 | CDC | 18 | NET | 11 |
-| ACC | 30 | SDC | 7 |
+| ACC | 30 | SDC | 8 |
 | HDL | 13 | CLK | 7 |
 | RDC | 5 | LIB, INP | 4 each |
 | CON, MODEL | 2 each | RST | 1 |
@@ -985,7 +990,7 @@ Independent DRAT certification is a strong argument here: a "proven" verdict doe
 | RTL | Not supported: unpacked structs, unions, assignment patterns `'{…}`, `task`, `defparam`, generate `case`, `class`, `while`/`repeat`/`forever`/`fork`, declarations inside procedural blocks, `case inside`, interface arrays, virtual interfaces, and system functions other than `$signed`, `$unsigned`, `$clog2` and `$bits`. x/z literals lower to 0. Loops are capped at 65,536 iterations |
 | Netlist | Integer parameters only; no positional connections; no operators in `assign`; up to 100 errors per file |
 | Liberty | Bus, bundle and statetable cells, and clock gates without pin roles, are black boxes |
-| SDC | Timing exceptions have no CDC effect; no `proc`; periods assumed in ns; `set_case_analysis` takes 0/1 only |
+| SDC | Timing exceptions have no CDC effect; a `proc` cannot redefine a built-in command (`SDC-W04`); no `catch`, `while` or arrays; periods assumed in ns; `set_case_analysis` takes 0/1 only |
 | Domains | Inferred clocks are asynchronous to everything. Identical clock sets (for example both sides of one clock mux) count as one domain. Reset domains are reported for information |
 | CDC search bounds | Chain walk max(min, 2) + 6 stages; hold-control walk 6 flops and 64 buffers; reset synchronizer search 16 stages |
 | Glitch check | Single source only; cone ≤ 4000 cells; 20,000 conflicts; Unknown keeps the warning |

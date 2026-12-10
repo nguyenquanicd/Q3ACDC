@@ -94,6 +94,11 @@ pub const RULES: &[(&str, Severity, &str)] = &[
         "Unsupported command (lenient)",
     ),
     (
+        "SDC-W04",
+        Severity::Warning,
+        "proc redefines a built-in command (ignored)",
+    ),
+    (
         "SDC-I01",
         Severity::Info,
         "Command ignored: no CDC effect in P0",

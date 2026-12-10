@@ -53,7 +53,8 @@ It reads RTL or gate-level netlists together with SDC constraints, and it keeps 
   - `create_clock` and `create_generated_clock`;
   - `set_clock_groups` and `set_case_analysis`;
   - `set_input_delay`;
-  - the `get_*` object queries.
+  - the `get_*` object queries;
+  - Tcl `proc` (default and `args` parameters, `return`), `upvar`, `global`, `info exists` and `error`.
 
   Timing exceptions are accepted and reported as having no CDC effect.
 - **CDC constraints and waivers:**
@@ -65,7 +66,7 @@ It reads RTL or gate-level netlists together with SDC constraints, and it keeps 
 - **Third-party IP:** Accellera CDC/RDC 1.0 abstractions, consumed and produced.
 - **Hierarchical flow:** block models (`*.q3model`) let a parent design reuse an analysed block's interface logic.
 
-### Checks (104 rules in 12 families)
+### Checks (105 rules in 12 families)
 - **Crossing discovery:** a domain lattice gives every flop its clocks, with generated clocks, clock muxes, clock gates and case analysis taken into account. A fast bitset pass then keeps only destinations that a foreign domain can reach.
 - **Synchronizer recognition:** synchronizer schemes are written as tree patterns in a small rule language (`schemes.q3rules`) and compiled into a deterministic tree automaton. The built-in schemes are:
   - N-flop chains;
@@ -371,7 +372,7 @@ RDC-A01  warning  ...  asynchronous reset 'rst_n' is deasserted asynchronously t
 | `ACC` | 30 | Accellera CDC 1.0 abstractions and IP integration |
 | `HDL` | 13 | RTL front end |
 | `NET` / `LIB` | 11 / 4 | Netlist and Liberty input, multi-drivers, loops |
-| `SDC` / `CON` | 7 / 2 | Constraints and waivers |
+| `SDC` / `CON` | 8 / 2 | Constraints and waivers |
 | `INP` / `MODEL` | 4 / 2 | Manifest, files, block models |
 
 ---
