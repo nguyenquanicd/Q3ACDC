@@ -10,17 +10,36 @@
 //! Usage:
 //!   q3acdc-gui <manifest.q3acdc> [--waivers <file>]   analyse, then browse
 //!   q3acdc-gui <report.json>                          browse a saved report
+//!
+//! The window draws its own menu bar (logo and Help menu): GPUI shows native
+//! menus only on macOS, and Q3ACDC runs on Windows and Linux.
 
 use gpui::{
-    App, Application, Bounds, ClickEvent, Context, Div, FocusHandle, Hsla, KeyDownEvent,
-    PathBuilder, Rgba, SharedString, Stateful, Window, WindowBounds, WindowOptions, canvas, div,
-    point, prelude::*, px, rgb, size, uniform_list,
+    App, Application, Bounds, ClickEvent, Context, Div, FocusHandle, Hsla, Image, ImageFormat,
+    KeyDownEvent, MouseButton, PathBuilder, Rgba, SharedString, Stateful, TitlebarOptions, Window,
+    WindowBounds, WindowOptions, canvas, deferred, div, img, point, prelude::*, px, rgb, rgba,
+    size, uniform_list,
 };
 use q3acdc_view::{
     ClockMap, Column, CrossingFilter, FindingFilter, Report, Schematic, SourceLoc, SourceWindow,
     WaiverDraft,
 };
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+/// The Q3ACDC logo (assets/logo/q3acdc-gui.png, cut from the VLSIT standard
+/// logo), built into the binary so the GUI needs no files next to it.
+const LOGO_PNG: &[u8] = include_bytes!("../../../assets/logo/q3acdc-gui.png");
+/// Width / height of LOGO_PNG.
+const LOGO_RATIO: f32 = 758. / 190.;
+
+fn logo(height: f32) -> gpui::Img {
+    static LOGO: OnceLock<Arc<Image>> = OnceLock::new();
+    let image = LOGO
+        .get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Png, LOGO_PNG.to_vec())))
+        .clone();
+    img(image).h(px(height)).w(px(height * LOGO_RATIO))
+}
 
 // ---------------------------------------------------------------- colours
 const BG: u32 = 0x1b1e24;
@@ -97,6 +116,41 @@ impl Tab {
     }
 }
 
+/// A page of the Help menu, shown in a dialog over the window.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Help {
+    Guide,
+    Keys,
+    Colours,
+    Cli,
+    About,
+}
+
+impl Help {
+    const ALL: [Help; 5] = [
+        Help::Guide,
+        Help::Keys,
+        Help::Colours,
+        Help::Cli,
+        Help::About,
+    ];
+    fn title(self) -> &'static str {
+        match self {
+            Help::Guide => "Quick guide",
+            Help::Keys => "Keyboard shortcuts",
+            Help::Colours => "Verdicts and colours",
+            Help::Cli => "Command line",
+            Help::About => "About Q3ACDC",
+        }
+    }
+    fn shortcut(self) -> &'static str {
+        match self {
+            Help::Guide => "F1",
+            _ => "",
+        }
+    }
+}
+
 /// Which text field the keyboard edits.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Edit {
@@ -129,6 +183,9 @@ struct Gui {
     schematic: Option<(String, Result<Schematic, String>)>,
     focus: FocusHandle,
     edit: Edit,
+    // Help menu: dropdown open, and the page shown in the dialog
+    help_menu: bool,
+    help: Option<Help>,
 }
 
 impl Gui {
@@ -163,6 +220,8 @@ impl Gui {
             schematic: None,
             focus: cx.focus_handle(),
             edit: Edit::None,
+            help_menu: false,
+            help: None,
         };
         g.refresh();
         g
@@ -216,6 +275,23 @@ impl Gui {
 
     fn key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
+        // Help: F1 opens the guide, Escape closes the menu or the dialog
+        if ks.key == "f1" {
+            self.help_menu = false;
+            self.help = Some(Help::Guide);
+            self.edit = Edit::None;
+            cx.notify();
+            return;
+        }
+        if ks.key == "escape" && (self.help_menu || self.help.is_some()) {
+            self.help_menu = false;
+            self.help = None;
+            cx.notify();
+            return;
+        }
+        if self.help.is_some() {
+            return;
+        }
         // paste (ctrl-v / cmd-v) as typed text, newlines dropped
         let pasted = if ks.key == "v" && (ks.modifiers.control || ks.modifiers.platform) {
             cx.read_from_clipboard()
@@ -399,7 +475,6 @@ impl Gui {
             .bg(rgb(PANEL))
             .border_b_1()
             .border_color(rgb(LINE))
-            .child(div().text_lg().text_color(rgb(FG)).child("Q3ACDC"))
             .child(label(self.title.clone(), MUTED).text_sm())
             .child(div().flex_1())
             .child(chip(
@@ -1221,6 +1296,301 @@ impl Gui {
     }
 }
 
+// ---------------------------------------------------------------- help
+
+/// The text of a Help page: (heading, lines) blocks.
+fn help_text(page: Help) -> Vec<(&'static str, Vec<String>)> {
+    let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    match page {
+        Help::Guide => vec![
+            (
+                "Open a design",
+                v(&[
+                    "Start the GUI on a manifest (.q3acdc) to analyse the design in-process,",
+                    "or on a saved report (.json) to browse it without re-running.",
+                    "Cones (Schematic tab) need a manifest; a saved report has no netlist.",
+                ]),
+            ),
+            (
+                "Tabs",
+                v(&[
+                    "Crossings: every clock domain crossing with its verdict, scheme and stages.",
+                    "    Click a column title to sort; click again to reverse.",
+                    "    Type in the filter box; pick All, Violations or Safe.",
+                    "Findings: rule findings by severity, with source and waiver state.",
+                    "Clock map: the clock domains and the crossings between them.",
+                    "Templates: synchronizer templates and their certified proofs.",
+                    "Waveform: the counterexample of a failed formal check (CDC-F02).",
+                    "Schematic: the fan-in cone of the selected crossing's destination.",
+                ]),
+            ),
+            (
+                "Waivers",
+                v(&[
+                    "Select a crossing or a finding; the waiver editor fills in rule, from and to.",
+                    "Type the reason. The editor checks the waiver and counts what it covers.",
+                    "Append to waiver file needs --waivers <file>; re-run to apply it.",
+                ]),
+            ),
+        ],
+        Help::Keys => vec![(
+            "Keys",
+            v(&[
+                "F1               open this guide",
+                "Escape           close the Help menu or dialog; stop editing a field",
+                "Click a field    start typing in the filter or the waiver reason",
+                "Enter            stop editing the field",
+                "Backspace        delete the last character",
+                "Ctrl+V           paste into the field (new lines become spaces)",
+            ]),
+        )],
+        Help::Colours => vec![
+            (
+                "Crossing verdicts",
+                v(&[
+                    "VIOLATION        red: unsafe crossing, fix the RTL or waive it",
+                    "ASSUMED          amber: safe only under a constraint or waiver",
+                    "SAFE_STRUCT      green: recognised synchronizer structure",
+                    "SAFE_COMB        green: safe combinational path",
+                ]),
+            ),
+            (
+                "Finding severities",
+                v(&[
+                    "error            red",
+                    "warning          amber",
+                    "info             blue",
+                    "waived findings are shown in grey",
+                ]),
+            ),
+            (
+                "Schematic taint",
+                v(&[
+                    "meta             red: may carry metastability",
+                    "settled          amber: settled through synchronizer stages",
+                    "clean            green: no metastability reaches it",
+                ]),
+            ),
+        ],
+        Help::Cli => vec![
+            (
+                "GUI",
+                v(&[
+                    "q3acdc-gui <manifest.q3acdc | report.json>",
+                    "    [--waivers <file>]   waiver file the editor appends to",
+                    "    [--tab <name>]       tab to open first (crossings, findings, ...)",
+                    "    [--select <dest>]    crossing to select on start",
+                ]),
+            ),
+            (
+                "Checker",
+                v(&[
+                    "q3acdc check <manifest> [--json|--text|--html|--sarif <file>]",
+                    "    run the CDC/RDC analysis and write the reports",
+                    "q3acdc rules                     list the rules",
+                    "q3acdc-check <formula.cnf> <proof.drat>",
+                    "    verify a DRAT proof certificate on its own",
+                    "Run q3acdc with no arguments to list every command.",
+                ]),
+            ),
+        ],
+        Help::About => vec![(
+            "Q3ACDC",
+            vec![
+                format!("Version {}", env!("CARGO_PKG_VERSION")),
+                "Clock domain crossing (CDC) and reset domain crossing (RDC) checker.".into(),
+                "Written in Rust; the analysis core uses the standard library only.".into(),
+                "GUI drawn with GPUI. Runs on Windows and Linux.".into(),
+                "Formal proofs carry DRAT certificates checked by q3acdc-check.".into(),
+                "© VLSIT. All rights reserved.".into(),
+            ],
+        )],
+    }
+}
+
+impl Gui {
+    /// The window's own menu bar: logo and the Help menu.
+    fn menu_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.help_menu;
+        let mut help = div().relative().child(
+            div()
+                .id("menu-help")
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .text_sm()
+                .when(open, |d| d.bg(rgb(LINE)))
+                .hover(|s| s.bg(rgb(LINE)))
+                .child("Help")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.help_menu = true;
+                    cx.notify();
+                })),
+        );
+        if open {
+            help = help.child(deferred(
+                div()
+                    .id("menu-help-items")
+                    .absolute()
+                    .top(px(30.))
+                    .left_0()
+                    .w(px(240.))
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgb(PANEL))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .shadow_lg()
+                    .text_sm()
+                    .occlude()
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.help_menu = false;
+                        cx.notify();
+                    }))
+                    .children(Help::ALL.iter().map(|&h| {
+                        div()
+                            .id(SharedString::from(format!("help-{}", h.title())))
+                            .flex()
+                            .justify_between()
+                            .px_3()
+                            .py_1()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0x2d3a4d)))
+                            .when(h == Help::About, |d| {
+                                d.mt_1().border_t_1().border_color(rgb(LINE))
+                            })
+                            .child(h.title())
+                            .child(label(h.shortcut(), MUTED))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.help_menu = false;
+                                this.help = Some(h);
+                                this.edit = Edit::None;
+                                cx.notify();
+                            }))
+                    })),
+            ));
+        }
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_3()
+            .py_1()
+            .bg(rgb(BG))
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .child(
+                div()
+                    .px_2()
+                    .py(px(2.))
+                    .rounded_md()
+                    .bg(rgb(0xffffff))
+                    .child(logo(26.)),
+            )
+            .child(help)
+    }
+
+    /// The dialog showing a Help page, over the whole window.
+    fn help_dialog(&self, page: Help, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut body = div()
+            .id("help-body")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .max_h(px(520.))
+            .overflow_y_scroll()
+            .text_sm();
+        if page == Help::About {
+            body = body.child(
+                div()
+                    .flex()
+                    .justify_center()
+                    .p_3()
+                    .mb_2()
+                    .rounded_md()
+                    .bg(rgb(0xffffff))
+                    .child(logo(96.)),
+            );
+        }
+        for (head, lines) in help_text(page) {
+            body = body.child(section(head)).children(
+                lines
+                    .into_iter()
+                    .map(|l| div().font_family("Consolas").text_color(rgb(FG)).child(l)),
+            );
+        }
+        let tabs = div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .children(Help::ALL.iter().map(|&h| {
+                button(
+                    SharedString::from(format!("hp-{}", h.title())),
+                    h.title(),
+                    h == page,
+                )
+                .text_xs()
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.help = Some(h);
+                    cx.notify();
+                }))
+            }));
+        deferred(
+            div()
+                .id("help-scrim")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x0000_00a0))
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.help = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .id("help-dialog")
+                        .w(px(720.))
+                        .p_4()
+                        .rounded_lg()
+                        .bg(rgb(PANEL))
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        // clicks inside the dialog do not close it
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .child(div().flex_1().text_lg().child(page.title()))
+                                .child(button("help-close", "Close", false).on_click(cx.listener(
+                                    |this, _: &ClickEvent, _, cx| {
+                                        this.help = None;
+                                        cx.notify();
+                                    },
+                                ))),
+                        )
+                        .child(tabs)
+                        .child(body)
+                        .child(label("Esc closes · F1 opens the quick guide", MUTED).text_xs()),
+                ),
+        )
+        .with_priority(1)
+    }
+}
+
 impl Render for Gui {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match self.tab {
@@ -1234,13 +1604,16 @@ impl Render for Gui {
         div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.key(ev, cx)))
+            .relative()
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(BG))
             .text_color(rgb(FG))
+            .child(self.menu_bar(cx))
             .child(self.header(cx))
             .child(div().flex().flex_1().min_h_0().child(body))
+            .when_some(self.help, |d, page| d.child(self.help_dialog(page, cx)))
     }
 }
 
@@ -1292,6 +1665,7 @@ fn main() {
         }
     };
     let title = path.display().to_string();
+    let window_title = format!("Q3ACDC — {title}");
     let _ = Rgba::default();
     Application::new().run(move |cx: &mut App| {
         cx.on_window_closed(|cx| {
@@ -1304,6 +1678,10 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(window_title.into()),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
             move |window, cx| {

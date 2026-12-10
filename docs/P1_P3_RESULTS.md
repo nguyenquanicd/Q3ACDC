@@ -159,6 +159,8 @@ Everything the screens show is computed in `q3acdc-view` with std only. The GPUI
 
 Usage: `q3acdc-gui <manifest.q3acdc | report.json> [--waivers <file>] [--tab <name>] [--select <dest>]`. A manifest is analysed in-process, which enables the schematic; a report JSON opens any saved run (corpus, CI, a colleague's report).
 
+The window draws its own menu bar, because GPUI shows native menus only on macOS. The bar holds the Q3ACDC logo (`assets/logo/q3acdc-gui.png`, built into the binary with `include_bytes!`) and a **Help** menu with five pages: Quick guide (also F1), Keyboard shortcuts, Verdicts and colours, Command line, and About Q3ACDC. A page opens in a dialog over the window; Esc, Close or a click outside closes it. The window title is `Q3ACDC — <input path>`. Checked on Windows on 2026-12-10.
+
 | Tab | What it shows |
 |---|---|
 | Crossings | the crossing browser: text filter, verdict filters, sortable columns. The detail panel shows the template certificate, the findings, the source window at the destination, a button to the schematic, and the waiver editor |
