@@ -1,0 +1,3 @@
+{ "exit_code": 0, "crossings": 1, "findings": [
+  { "rule": "CDC-S01", "objects": ["d_a", "sy[0]"] }
+] }

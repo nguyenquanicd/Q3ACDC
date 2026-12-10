@@ -348,9 +348,29 @@ pub const RULES: &[(&str, Severity, &str)] = &[
         "Async control tested at the opposite level of its edge",
     ),
     (
+        "HDL-W09",
+        Severity::Warning,
+        "$warning elaboration task in a generate block that is taken",
+    ),
+    (
+        "HDL-W10",
+        Severity::Warning,
+        "Simulation-only process left out (initial/final, always without event control)",
+    ),
+    (
+        "HDL-W11",
+        Severity::Warning,
+        "Non-synthesizable function left out (never called)",
+    ),
+    (
         "HDL-I01",
         Severity::Info,
         "Operator approximated by a dependency-preserving network",
+    ),
+    (
+        "HDL-I02",
+        Severity::Info,
+        "$info elaboration task in a generate block that is taken",
     ),
     (
         "CLK-E01",

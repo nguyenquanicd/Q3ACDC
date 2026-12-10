@@ -1,0 +1,4 @@
+{ "exit_code": 1, "crossings": 2, "findings": [
+  { "rule": "CDC-S01", "objects": ["d_a[0]", "gl[0].sync.sy[0]"] },
+  { "rule": "CDC-U01", "objects": ["d_a[1]", "gl[1].raw.q"] }
+] }
