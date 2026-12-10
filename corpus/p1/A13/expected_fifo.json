@@ -1,0 +1,18 @@
+{ "exit_code": 0, "crossings": 22, "groups": 3, "findings": [
+  { "rule": "CDC-F01", "objects": ["rgray", "rq1"] },
+  { "rule": "CDC-F01", "objects": ["wgray", "wq1"] },
+  { "rule": "CDC-S01", "objects": ["wgray[0]", "wq1[0]"] },
+  { "rule": "CDC-S01", "objects": ["wgray[1]", "wq1[1]"] },
+  { "rule": "CDC-S01", "objects": ["wgray[2]", "wq1[2]"] },
+  { "rule": "CDC-S01", "objects": ["rgray[0]", "rq1[0]"] },
+  { "rule": "CDC-S01", "objects": ["rgray[1]", "rq1[1]"] },
+  { "rule": "CDC-S01", "objects": ["rgray[2]", "rq1[2]"] },
+  { "rule": "CDC-S06", "objects": ["rgray", "rq1"] },
+  { "rule": "CDC-S06", "objects": ["wgray", "wq1"] },
+  { "rule": "CDC-S07", "objects": ["mem", "q"] },
+  { "rule": "RDC-A01", "objects": ["rst_n", "clk_a"] },
+  { "rule": "RDC-A01", "objects": ["rst_n", "clk_b"] },
+  { "rule": "RDC-C01", "objects": ["wgray", "mem"] },
+  { "rule": "RDC-C01", "objects": ["rbin", "q"] },
+  { "rule": "RDC-C01", "objects": ["rq2", "mem"] },
+  { "rule": "RDC-C01", "objects": ["wbin", "mem"] } ] }

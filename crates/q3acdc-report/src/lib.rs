@@ -460,6 +460,11 @@ pub const RULES: &[(&str, Severity, &str)] = &[
         "Gray-coded bus synchronized bit-by-bit",
     ),
     (
+        "CDC-S07",
+        Severity::Info,
+        "Asynchronous FIFO read: memory written in one domain, read in another (SAFE_STRUCT)",
+    ),
+    (
         "CDC-R01",
         Severity::Warning,
         "Separately synchronized signals reconverge",

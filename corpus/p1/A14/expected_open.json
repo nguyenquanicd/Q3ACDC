@@ -1,0 +1,5 @@
+{ "exit_code": 0, "crossings": 0, "groups": 0, "findings": [
+  { "rule": "NET-I01", "objects": ["we_q"] },
+  { "rule": "RDC-A01", "objects": ["rst_n", "clk"] },
+  { "rule": "RDC-C01", "objects": ["wd_q", "mem"] },
+  { "rule": "RDC-C01", "objects": ["wa_q", "mem"] } ] }

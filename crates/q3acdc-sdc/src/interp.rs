@@ -535,6 +535,7 @@ impl<'a> Interp<'a> {
             "q3_cdc_sync_cell" => self.guard(line, |s| s.cmd_sync_cell(&args, line)),
             "q3_cdc_min_sync_stages" => self.guard(line, |s| s.cmd_min_stages(&args, line)),
             "q3_cdc_waive" => self.guard(line, |s| s.cmd_waive(&args, line)),
+            "q3_cdc_fifo" => self.guard(line, |s| s.cmd_fifo(&args, line)),
             n if IGNORED.contains(&n) => {
                 self.diags.push(Diag::info(
                     "SDC-I01",
@@ -1330,6 +1331,40 @@ impl<'a> Interp<'a> {
                 loc: self.loc(line),
                 from_delay: true,
             });
+        }
+        Ok(())
+    }
+
+    /// `q3_cdc_fifo -memory <glob>`: the memory (register name without its
+    /// indices) of an asynchronous FIFO.
+    fn cmd_fifo(&mut self, args: &[String], line: u32) -> Result<(), Diag> {
+        let (o, pos) = self
+            .opts("q3_cdc_fifo", args, &[], &["-memory"], &[], line)
+            .map_err(con)?;
+        if !pos.is_empty() {
+            return Err(Diag::error(
+                "CON-E01",
+                self.loc(line),
+                format!("q3_cdc_fifo: unexpected argument '{}'", pos[0]),
+            ));
+        }
+        let mems: Vec<String> = o.get("-memory").cloned().unwrap_or_default();
+        if mems.is_empty() || mems.iter().any(|m| m.trim().is_empty()) {
+            return Err(Diag::error(
+                "CON-E01",
+                self.loc(line),
+                "q3_cdc_fifo: -memory <pattern> is required",
+            ));
+        }
+        for m in mems {
+            for e in list::split(&m).map_err(|e| Diag::error("CON-E01", self.loc(line), e))? {
+                // a `cell:` object from get_cells names a memory bit: keep its register
+                let name = Obj::decode(&e).map_or(e, |o| o.name);
+                self.cons.fifos.push(FifoDecl {
+                    memory: name,
+                    loc: self.loc(line),
+                });
+            }
         }
         Ok(())
     }

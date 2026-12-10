@@ -13,6 +13,7 @@ const ALWAYS_INFO: &[&str] = &[
     "CDC-S01",
     "CDC-S05",
     "CDC-S06",
+    "CDC-S07",
     "CDC-Q01",
     "NET-I01",
     "CLK-I02",

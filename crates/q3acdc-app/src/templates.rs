@@ -159,6 +159,7 @@ pub fn prove(t: Template) -> Proof {
         ),
         Template::Rule(i) => (format!("rule {}", i + 1), None),
         Template::LibSync => ("scheme lib_sync SYNC".to_string(), None),
+        Template::Fifo => ("asynchronous FIFO read (CDC-S07)".to_string(), None),
     };
     let mut cert = TemplateCert {
         id: t.id(),
@@ -188,6 +189,17 @@ pub fn prove(t: Template) -> Proof {
         cert.engine = "declaration";
         cert.property =
             "library synchronizer cell: trusted as declared (its inside is not modelled)".into();
+        cert.hash = hash(&cert.source, "", &cert.property);
+        out.cert = cert;
+        return out;
+    }
+    if t == Template::Fifo {
+        cert.status = "assumed";
+        cert.engine = "structure";
+        cert.property = "memory written in one domain and read in another under a read-domain address; \
+            write and read pointers cross through recognised gray-coded synchronizers, or the FIFO is \
+            declared by q3_cdc_fifo; the full/empty logic is not verified"
+            .into();
         cert.hash = hash(&cert.source, "", &cert.property);
         out.cert = cert;
         return out;
@@ -317,6 +329,7 @@ pub fn all_templates(max_stages: u32) -> BTreeSet<Template> {
         }
     }
     s.insert(Template::LibSync);
+    s.insert(Template::Fifo);
     s
 }
 
@@ -376,7 +389,7 @@ mod tests {
         for p in proofs_for(&all_templates(MAX_STAGES)) {
             let c = &p.cert;
             match c.id.as_str() {
-                "lib_sync" => assert_eq!(c.status, "assumed"),
+                "lib_sync" | "fifo" => assert_eq!(c.status, "assumed"),
                 _ => {
                     assert_eq!(c.status, "proven", "{}: {}", c.id, c.note);
                     assert!(c.obligations > 0 && p.drat.len() == c.obligations);

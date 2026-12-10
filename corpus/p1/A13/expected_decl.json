@@ -1,0 +1,2 @@
+{ "exit_code": 0, "crossings": 16, "groups": 1, "findings": [
+  { "rule": "CDC-S07", "objects": ["mem", "q"] } ] }

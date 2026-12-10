@@ -16,6 +16,7 @@ use q3acdc_base::par::par_map_sink;
 use q3acdc_base::{Fingerprint, Hasher128};
 use q3acdc_domain::{Domains, PortDomain, Rel};
 use q3acdc_sir::{CellKind, CombOp, NONE, Role, Sir};
+use q3acdc_text::glob::glob_match;
 use q3acdc_text::{Diag, Loc};
 use scheme::{Matcher, Scheme, through_bufs};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -45,6 +46,8 @@ pub enum Template {
     Rule(u16),
     /// A library synchronizer cell (declared, not proven).
     LibSync,
+    /// An asynchronous FIFO read (recognised or declared, not proven).
+    Fifo,
 }
 
 impl Template {
@@ -53,6 +56,7 @@ impl Template {
             Template::Nff(n) => format!("nff:{n}"),
             Template::Rule(i) => format!("rule:{}", i + 1),
             Template::LibSync => "lib_sync".into(),
+            Template::Fifo => "fifo".into(),
         }
     }
 }
@@ -606,6 +610,9 @@ struct DestOut {
     pending: Option<Pending>,
     /// Element capturing a crossing whose value may be metastable (taint seed).
     capture: Option<u32>,
+    /// A read through a destination-domain select, decided once the
+    /// synchronized pointers are known.
+    read: Option<Read>,
 }
 
 impl DestOut {
@@ -619,6 +626,7 @@ impl DestOut {
             && self.tail.is_none()
             && self.pending.is_none()
             && self.capture.is_none()
+            && self.read.is_none()
     }
 }
 
@@ -762,6 +770,30 @@ fn hold_control(sir: &Sir, d: &Domains, c: u32) -> Option<u32> {
         .filter(|&p| sir.pin(p).role() == Role::In)
         .any(|p| through_bufs(sir, sir.pin_net(p)) == q);
     (recirc && s != NONE && d.consts[s as usize].is_none()).then_some(s)
+}
+
+/// Whether the data-hold capture of cell `c` happens when its control `ctl`
+/// is 1: an enable pin, or a recirculation mux that keeps Q on select 0
+/// (`D = S ? x : Q` captures on 0).
+fn hold_active_high(sir: &Sir, c: u32, ctl: u32) -> bool {
+    if sir.net_of(c, Role::En) == ctl {
+        return true;
+    }
+    let q = sir.net_of(c, Role::Q);
+    let dn = sir.net_of(c, Role::D);
+    if q == NONE || dn == NONE {
+        return true;
+    }
+    let Some(m) = sir.driver_cell(through_bufs(sir, dn)) else {
+        return true;
+    };
+    // inputs In(A), In(B): B is selected on 1
+    let b = sir
+        .cell_pins(m)
+        .filter(|&p| sir.pin(p).role() == Role::In)
+        .map(|p| sir.pin_net(p))
+        .nth(1);
+    !b.is_some_and(|b| through_bufs(sir, b) == q)
 }
 
 /// Terminal loads of `n` following buffers (and inverters, which are counted).
@@ -928,16 +960,19 @@ fn emit(
                 "data-hold (MCP/handshake) capture at '{dest}' qualified by synchronized control '{note}'"
             ),
             "CDC-U01" => format!(
-                "crossing into '{}' from {} has no synchronizer",
+                "crossing into '{}' from {} has no synchronizer{}",
                 dest,
-                e.srcs.join(", ")
+                e.srcs.join(", "),
+                if note.is_empty() {
+                    String::new()
+                } else {
+                    format!("; {note}")
+                }
             ),
             "CDC-U02" if note.is_empty() => {
                 format!("crossing into latch '{dest}' is not a recognised synchronizer")
             }
-            "CDC-U02" => format!(
-                "data-hold capture at '{dest}': control '{note}' is not driven by a synchronized signal"
-            ),
+            "CDC-U02" => format!("data-hold capture at '{dest}': {note}"),
             "CDC-G01" => match &e.hazard {
                 Some(w) => format!(
                     "combinational logic before first synchronizer stage '{dest}' (glitch risk: static hazard when {w}, SAT)"
@@ -1157,6 +1192,37 @@ fn analyze_dest(ctx: &Ctx, sc: &mut Scratch, c: u32) -> DestOut {
     let mut e = e;
     e.rule_idx = rule_idx;
 
+    // a capture through a destination-domain select of several crossing
+    // sources (a memory or register-file read) is a data capture with logic
+    // in front: never the first stage of a synchronizer, whatever follows it
+    if matches!(sch, Scheme::Nff | Scheme::Hold) && crossing_srcs.len() >= 2 {
+        let dn = sir.net_of(c, Role::D);
+        if dn != NONE
+            && let Some(sels) = mux_read_selects(ctx, dn, &dest_clocks)
+        {
+            let hold_ctl = (sch == Scheme::Hold).then(|| {
+                binds
+                    .iter()
+                    .find(|b| b.0 == "ctl")
+                    .map(|b| b.1)
+                    .expect("a hold rule binds @ctl")
+            });
+            out.read = Some(Read {
+                e,
+                sels,
+                src_cells: crossing_srcs.iter().map(|(s, _, _)| s.cell).collect(),
+                src_doms: crossing_srcs
+                    .iter()
+                    .map(|(s, _, _)| s.dom.clone())
+                    .collect(),
+                hold_ctl,
+                sdoms,
+                m01,
+            });
+            return out;
+        }
+    }
+
     // data-hold captures are decided after all destinations are known
     if sch == Scheme::Hold {
         let ctl = binds
@@ -1249,6 +1315,163 @@ fn analyze_dest(ctx: &Ctx, sc: &mut Scratch, c: u32) -> DestOut {
     out
 }
 
+/// A capture through a destination-domain select (memory read), waiting for
+/// the synchronized pointers.
+struct Read {
+    e: Emit,
+    /// Selects of the read muxes (destination-domain nets).
+    sels: Vec<u32>,
+    /// Driving cells of the crossing sources.
+    src_cells: Vec<u32>,
+    src_doms: Vec<SrcDom>,
+    /// Control of a data-hold capture (`if (re) q <= mem[ra]`).
+    hold_ctl: Option<u32>,
+    sdoms: Vec<String>,
+    m01: bool,
+}
+
+/// Selects of the muxes in the combinational cone of `root` that pick
+/// between crossing values under a select no crossing value reaches (an
+/// address of the destination domain). `None` when there is none.
+fn mux_read_selects(ctx: &Ctx, root: u32, dest_clocks: &[u32]) -> Option<Vec<u32>> {
+    let (sir, d) = (ctx.sir, ctx.d);
+    let mut sels = Vec::new();
+    let mut stack = vec![root];
+    let mut seen = BTreeSet::new();
+    let mut ins = Vec::new();
+    while let Some(n) = stack.pop() {
+        if !seen.insert(n) || d.consts[n as usize].is_some() || d.static_nets.contains(n as usize) {
+            continue;
+        }
+        let Some(c) = sir.driver_cell(n) else {
+            continue;
+        };
+        let kind = sir.cells[c as usize].kind;
+        if !matches!(kind, CellKind::Comb(_)) {
+            continue;
+        }
+        if kind == CellKind::Comb(CombOp::Mux2) {
+            let s = sir.net_of(c, Role::Sel);
+            let data: Vec<u32> = sir
+                .cell_pins(c)
+                .filter(|&p| sir.pin(p).role() == Role::In)
+                .map(|p| sir.pin_net(p))
+                .filter(|&x| x != NONE)
+                .collect();
+            if s != NONE
+                && d.consts[s as usize].is_none()
+                && !ctx.filter_pass(dest_clocks, &[s])
+                && ctx.filter_pass(dest_clocks, &data)
+            {
+                sels.push(s);
+            }
+        }
+        comb_inputs(sir, d, c, &mut ins);
+        stack.extend(ins.iter().copied());
+    }
+    sels.sort();
+    sels.dedup();
+    (!sels.is_empty()).then_some(sels)
+}
+
+/// Flops driving the combinational cones of `roots` that satisfy `keep`.
+fn flop_leaves(sir: &Sir, d: &Domains, roots: &[u32], keep: &dyn Fn(u32) -> bool) -> BTreeSet<u32> {
+    let mut out = BTreeSet::new();
+    let mut stack = roots.to_vec();
+    let mut seen = BTreeSet::new();
+    let mut ins = Vec::new();
+    while let Some(n) = stack.pop() {
+        if n == NONE || !seen.insert(n) || d.consts[n as usize].is_some() {
+            continue;
+        }
+        let Some(c) = sir.driver_cell(n) else {
+            continue;
+        };
+        let kind = sir.cells[c as usize].kind;
+        if matches!(kind, CellKind::Comb(_)) {
+            comb_inputs(sir, d, c, &mut ins);
+            stack.extend(ins.iter().copied());
+        } else if matches!(kind, CellKind::Flop { .. }) && keep(c) {
+            out.insert(c);
+        }
+    }
+    out
+}
+
+/// The memory of a read: every crossing source is a flop of one register
+/// (`mem` of `mem[i][j]`) in one source clock domain. (memory, domain).
+fn read_memory(sir: &Sir, r: &Read) -> Option<(String, String)> {
+    let mut mem: Option<&str> = None;
+    for &c in &r.src_cells {
+        if c == NONE || !matches!(sir.cells[c as usize].kind, CellKind::Flop { .. }) {
+            return None;
+        }
+        let m = rdc::register_name(sir.cell_name(c));
+        if *mem.get_or_insert(m) != m {
+            return None;
+        }
+    }
+    let dom = r.src_doms.first()?;
+    if r.src_doms.iter().any(|x| x != dom) || !matches!(dom, SrcDom::Clocks(_)) {
+        return None;
+    }
+    Some((mem?.to_string(), r.sdoms.first()?.clone()))
+}
+
+/// A gray-coded bus synchronized bit by bit: a FIFO pointer candidate.
+struct GrayPtr {
+    name: String,
+    sdom: String,
+    ddom: String,
+    /// Source register bits and the flops of their domain feeding them.
+    cone: BTreeSet<u32>,
+}
+
+/// Flops of domain `dom` (other than the memory itself) that drive the
+/// write enable, address or data of memory `mem`'s cells.
+fn memory_writers(sir: &Sir, d: &Domains, mem: &str, dom: &str) -> BTreeSet<u32> {
+    let roots: Vec<u32> = sir
+        .sequential_cells()
+        .filter(|&c| rdc::register_name(sir.cell_name(c)) == mem)
+        .flat_map(|c| data_nets(sir, c))
+        .collect();
+    flop_leaves(sir, d, &roots, &|f| {
+        clock_label(d, f) == dom && rdc::register_name(sir.cell_name(f)) != mem
+    })
+}
+
+/// Decide a data-hold capture once the synchronizer map is known.
+fn decide_hold(
+    sir: &Sir,
+    d: &Domains,
+    p: &Pending,
+    sync_first: &BTreeMap<u32, Vec<String>>,
+) -> DestOut {
+    let mut out = DestOut::default();
+    let key = &d.seq_clocks[p.e.cell as usize];
+    let active_high = hold_active_high(sir, p.e.cell, p.ctl);
+    match mcp_control(
+        sir,
+        d,
+        p.ctl,
+        active_high,
+        key,
+        sync_first,
+        &p.sdoms,
+        &p.e.ddom,
+    ) {
+        Ok(q) => {
+            let mut em = vec!["CDC-S05"];
+            if p.m01 {
+                em.push("CDC-M01");
+            }
+            emit(&p.e, &em, Some("mcp"), 0, &q, &mut out);
+        }
+        Err(why) => emit(&p.e, &["CDC-U02"], None, 0, &why, &mut out),
+    }
+    out
+}
+
 /// A data-hold capture waiting for the synchronizer map.
 struct Pending {
     e: Emit,
@@ -1291,75 +1514,306 @@ struct Tail {
     src_cell: Option<u32>,
 }
 
+/// Clock set of a sequential cell as a domain label (`a+b`), the form
+/// `dom_label` gives a source domain.
+fn clock_label(d: &Domains, c: u32) -> String {
+    let mut v: Vec<u32> = d.seq_clocks[c as usize].iter().map(|e| e.0).collect();
+    v.sort();
+    v.dedup();
+    v.iter()
+        .map(|&k| d.clocks[k as usize].name.as_str())
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+/// Terms that must all hold for `n == want`: the conjuncts of an AND (or of
+/// the dual forms NOR, OR with `want = 0`, NAND with `want = 0`), followed
+/// through buffers and inverters. A net that does not decompose is a term.
+fn conjuncts(sir: &Sir, d: &Domains, n: u32, want: bool, out: &mut Vec<u32>) {
+    let mut stack = vec![(n, want)];
+    let mut seen = BTreeSet::new();
+    while let Some((n, want)) = stack.pop() {
+        if !seen.insert((n, want)) {
+            continue;
+        }
+        let Some(c) = sir.driver_cell(n) else {
+            out.push(n);
+            continue;
+        };
+        let ins = || {
+            sir.cell_pins(c)
+                .filter(|&p| sir.pin(p).role() == Role::In)
+                .map(|p| sir.pin_net(p))
+                .filter(|&x| x != NONE)
+                .collect::<Vec<u32>>()
+        };
+        match (sir.cells[c as usize].kind, want) {
+            (CellKind::Comb(CombOp::Buf), w) => stack.extend(ins().into_iter().map(|x| (x, w))),
+            (CellKind::Comb(CombOp::Inv), w) => stack.extend(ins().into_iter().map(|x| (x, !w))),
+            (CellKind::Comb(CombOp::And), true) | (CellKind::Comb(CombOp::Nand), false) => {
+                stack.extend(ins().into_iter().map(|x| (x, true)))
+            }
+            (CellKind::Comb(CombOp::Or), false) | (CellKind::Comb(CombOp::Nor), true) => {
+                stack.extend(ins().into_iter().map(|x| (x, false)))
+            }
+            _ if d.consts[n as usize].is_some() => {}
+            _ => out.push(n),
+        }
+    }
+    out.sort();
+    out.dedup();
+}
+
+/// Kind of one leaf of a data-hold control.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CtlLeaf {
+    /// Destination-domain signal: a flop of the capture's clock, or an input
+    /// port / IP output whose declared domain is exactly that clock.
+    Dest,
+    /// Destination flop fed (through same-domain flops) by a first stage
+    /// synchronized from these source domains; `depth` flops after it.
+    Qualifier { depth: u32, doms: Vec<String> },
+    /// Register of a source domain (`label`), assumed held like the data.
+    Held { label: String },
+    /// Anything else: rejects the capture.
+    Foreign,
+}
+
 /// Is `ctl` (a destination-domain control) qualified by a synchronized signal
-/// from one of `sdoms`? Returns the synchronized flop that qualifies it.
+/// from one of `sdoms`? Returns the synchronizer output that qualifies it
+/// (the one nearest to the first stage), or why it is not qualified.
+///
+/// Leaves of the control's combinational cone:
+/// * flops of the capture's clock, and input ports / IP outputs declared in
+///   exactly that clock, are destination signals: they can only delay or
+///   repeat the capture, which the synchronized qualifier already gates;
+/// * a register of a source domain that the qualifier is synchronized from is
+///   accepted as one more held source (the scheme already assumes the data is
+///   held while the qualifier is active), but only outside the term that
+///   gates the capture: some conjunct of the capture condition must depend on
+///   the qualifier and on destination signals alone;
+/// * anything else (another domain, an asynchronous or undeclared input, an
+///   undeclared blackbox output, an undriven net) rejects the capture.
+#[allow(clippy::too_many_arguments)]
 fn mcp_control(
     sir: &Sir,
     d: &Domains,
     ctl: u32,
+    active_high: bool,
     dest_key: &[(u32, bool)],
     sync_first: &BTreeMap<u32, Vec<String>>,
     sdoms: &[String],
-) -> Option<String> {
-    let mut stack = vec![ctl];
-    let mut seen = BTreeSet::new();
-    let mut found: Option<String> = None;
-    let mut ins = Vec::new();
-    while let Some(n) = stack.pop() {
-        if !seen.insert(n) || d.consts[n as usize].is_some() || d.static_nets.contains(n as usize) {
-            continue;
-        }
-        let c = sir.driver_cell(n)?;
-        let k = sir.cells[c as usize].kind;
-        if matches!(k, CellKind::Comb(_)) {
-            comb_inputs(sir, d, c, &mut ins);
-            stack.extend(ins.iter().copied());
-            continue;
-        }
-        if !k.is_sequential() || &d.seq_clocks[c as usize] != dest_key {
-            return None;
-        }
-        if sync_first.contains_key(&c) {
-            // first stage used directly: metastable control
-            continue;
-        }
-        // walk back along same-domain flops to a first stage fed from a source domain
-        let mut cur = c;
-        for _ in 0..6 {
-            let dn = sir.net_of(cur, Role::D);
-            if dn == NONE {
-                break;
-            }
-            let mut m = dn;
-            for _ in 0..64 {
-                match sir.driver_cell(m) {
-                    Some(b)
-                        if matches!(
-                            sir.cells[b as usize].kind,
-                            CellKind::Comb(CombOp::Buf | CombOp::Inv)
-                        ) =>
-                    {
-                        m = sir.net_of(b, Role::In)
-                    }
-                    _ => break,
-                }
-            }
-            let Some(p) = sir.driver_cell(m) else { break };
-            if !{ sir.cells[p as usize].kind }.is_sequential()
-                || &d.seq_clocks[p as usize] != dest_key
+    ddom: &str,
+) -> Result<String, String> {
+    let ctl_name = sir.net_name(ctl);
+    let mut dest_clocks: Vec<u32> = dest_key.iter().map(|e| e.0).collect();
+    dest_clocks.sort();
+    dest_clocks.dedup();
+    let foreign = |leaf: &str| {
+        format!("control '{ctl_name}' depends on '{leaf}', which is not in domain '{ddom}'")
+    };
+    // leaves of the cone of `root`, each classified once
+    let mut memo = BTreeMap::new();
+    type Memo = BTreeMap<u32, (String, CtlLeaf)>;
+    let leaves_of = |memo: &mut Memo, root: u32| -> Result<Vec<u32>, String> {
+        let mut stack = vec![root];
+        let mut seen = BTreeSet::new();
+        let mut leaves = Vec::new();
+        let mut ins = Vec::new();
+        while let Some(n) = stack.pop() {
+            if !seen.insert(n)
+                || d.consts[n as usize].is_some()
+                || d.static_nets.contains(n as usize)
             {
-                break;
+                continue;
             }
-            if let Some(doms) = sync_first.get(&p)
-                && doms.iter().any(|x| sdoms.contains(x))
+            let Some(c) = sir.driver_cell(n) else {
+                return Err(foreign(sir.net_name(n)));
+            };
+            if matches!(sir.cells[c as usize].kind, CellKind::Comb(_)) {
+                comb_inputs(sir, d, c, &mut ins);
+                stack.extend(ins.iter().copied());
+                continue;
+            }
+            let (name, kind) = memo
+                .entry(n)
+                .or_insert_with(|| ctl_leaf(sir, d, n, c, dest_key, &dest_clocks, sync_first));
+            if *kind == CtlLeaf::Foreign {
+                return Err(foreign(name));
+            }
+            leaves.push(n);
+        }
+        leaves.sort();
+        Ok(leaves)
+    };
+    let leaves = leaves_of(&mut memo, ctl)?;
+    // qualifiers synchronized from a source domain of this capture
+    let quals: Vec<(u32, String, Vec<String>, u32)> = leaves
+        .iter()
+        .filter_map(|n| match &memo[n] {
+            (name, CtlLeaf::Qualifier { depth, doms })
+                if doms.iter().any(|x| sdoms.contains(x)) =>
             {
-                found.get_or_insert_with(|| sir.name_of(&sir.cells[c as usize]).to_string());
-                break;
+                Some((*depth, name.clone(), doms.clone(), *n))
             }
-            cur = p;
+            _ => None,
+        })
+        .collect();
+    let Some(best) = quals.iter().min_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1))) else {
+        return Err(format!(
+            "control '{ctl_name}' is not qualified by a signal synchronized from '{}'",
+            sdoms.join("', '")
+        ));
+    };
+    let qualifier = best.1.clone();
+    let held: Vec<(String, String)> = leaves
+        .iter()
+        .filter_map(|n| match &memo[n] {
+            (name, CtlLeaf::Held { label }) => Some((name.clone(), label.clone())),
+            _ => None,
+        })
+        .collect();
+    if held.is_empty() {
+        return Ok(qualifier);
+    }
+    // a held register from a domain no qualifier is synchronized from
+    if let Some((name, _)) = held
+        .iter()
+        .find(|(_, l)| !quals.iter().any(|q| q.2.iter().any(|x| x == l)))
+    {
+        return Err(foreign(name));
+    }
+    // some conjunct of the capture condition is gated by a qualifier and
+    // depends on destination signals only
+    let mut terms = Vec::new();
+    conjuncts(sir, d, ctl, active_high, &mut terms);
+    for t in terms {
+        let Ok(tl) = leaves_of(&mut memo, t) else {
+            continue;
+        };
+        let only_dest = tl
+            .iter()
+            .all(|n| matches!(memo[n].1, CtlLeaf::Dest | CtlLeaf::Qualifier { .. }));
+        if let Some(q) = quals
+            .iter()
+            .filter(|q| tl.contains(&q.3))
+            .min_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)))
+            && only_dest
+        {
+            return Ok(q.1.clone());
         }
     }
-    found
+    Err(format!(
+        "control '{ctl_name}' depends on source register '{}' ({}) outside the term gated by the synchronized control '{qualifier}'",
+        held[0].0, held[0].1
+    ))
+}
+
+/// Classify one non-combinational leaf `n` (driven by cell `c`) of a
+/// data-hold control. Returns its name and kind.
+fn ctl_leaf(
+    sir: &Sir,
+    d: &Domains,
+    n: u32,
+    c: u32,
+    dest_key: &[(u32, bool)],
+    dest_clocks: &[u32],
+    sync_first: &BTreeMap<u32, Vec<String>>,
+) -> (String, CtlLeaf) {
+    let k = sir.cells[c as usize].kind;
+    let cell_name = sir.name_of(&sir.cells[c as usize]).to_string();
+    match k {
+        CellKind::InPort => {
+            let name = sir
+                .ports
+                .iter()
+                .find(|p| p.1 == c)
+                .map(|p| p.0.clone())
+                .unwrap_or(cell_name);
+            let dest =
+                matches!(d.port_domain.get(&c), Some(PortDomain::Clock(k)) if dest_clocks == [*k]);
+            return (
+                name,
+                if dest {
+                    CtlLeaf::Dest
+                } else {
+                    CtlLeaf::Foreign
+                },
+            );
+        }
+        CellKind::Blackbox => {
+            let dest = d.ip_src.get(&n).is_some_and(|v| {
+                let mut v = v.clone();
+                v.sort();
+                v.dedup();
+                v == dest_clocks
+            });
+            let name = ip::pin_label(sir, c, n);
+            return (
+                name,
+                if dest {
+                    CtlLeaf::Dest
+                } else {
+                    CtlLeaf::Foreign
+                },
+            );
+        }
+        _ => {}
+    }
+    if !k.is_sequential() {
+        return (cell_name, CtlLeaf::Foreign);
+    }
+    if &d.seq_clocks[c as usize] != dest_key {
+        // a register of another domain: held source if it is a flop of a
+        // single known clock set (checked against the qualifier later)
+        if matches!(k, CellKind::Flop { .. }) && !d.seq_clocks[c as usize].is_empty() {
+            let label = clock_label(d, c);
+            return (cell_name, CtlLeaf::Held { label });
+        }
+        return (cell_name, CtlLeaf::Foreign);
+    }
+    if sync_first.contains_key(&c) {
+        // first stage used directly: metastable, never a qualifier
+        return (cell_name, CtlLeaf::Dest);
+    }
+    // walk back along same-domain flops to a first stage fed from a source domain
+    let mut cur = c;
+    for depth in 1..=6 {
+        let dn = sir.net_of(cur, Role::D);
+        if dn == NONE {
+            break;
+        }
+        let mut m = dn;
+        for _ in 0..64 {
+            match sir.driver_cell(m) {
+                Some(b)
+                    if matches!(
+                        sir.cells[b as usize].kind,
+                        CellKind::Comb(CombOp::Buf | CombOp::Inv)
+                    ) =>
+                {
+                    m = sir.net_of(b, Role::In)
+                }
+                _ => break,
+            }
+        }
+        let Some(p) = sir.driver_cell(m) else { break };
+        if !{ sir.cells[p as usize].kind }.is_sequential() || &d.seq_clocks[p as usize] != dest_key
+        {
+            break;
+        }
+        if let Some(doms) = sync_first.get(&p) {
+            return (
+                cell_name,
+                CtlLeaf::Qualifier {
+                    depth,
+                    doms: doms.clone(),
+                },
+            );
+        }
+        cur = p;
+    }
+    (cell_name, CtlLeaf::Dest)
 }
 
 /// Is a bus of synchronized source bits gray-coded by construction? Each bit's
@@ -1475,6 +1929,7 @@ pub fn analyze(sir: &Sir, d: &Domains, threads: usize) -> CdcResult {
     let mut sync_first: BTreeMap<u32, Vec<String>> = BTreeMap::new();
     let mut tails: Vec<TailS> = Vec::new();
     let mut pending: Vec<Pending> = Vec::new();
+    let mut reads: Vec<Read> = Vec::new();
     let mut captures: Vec<u32> = Vec::new();
     // each destination's results are merged in order as soon as they exist
     par_map_sink(
@@ -1521,28 +1976,207 @@ pub fn analyze(sir: &Sir, d: &Domains, threads: usize) -> CdcResult {
                 });
             }
             pending.extend(o.pending);
+            reads.extend(o.read);
         },
     );
 
-    // data-hold (MCP / handshake) captures
-    for p in pending {
-        let mut out = DestOut::default();
-        let key = &d.seq_clocks[p.e.cell as usize];
-        let ctl_name = sir.net_name(p.ctl).to_string();
-        match mcp_control(sir, d, p.ctl, key, &sync_first, &p.sdoms) {
-            Some(q) => {
-                let mut em = vec!["CDC-S05"];
-                if p.m01 {
-                    em.push("CDC-M01");
-                }
-                emit(&p.e, &em, Some("mcp"), 0, &q, &mut out);
-            }
-            None => emit(&p.e, &["CDC-U02"], None, 0, &ctl_name, &mut out),
+    // gray-coded buses: clean NFF crossings grouped by (source vector, dest vector, domains)
+    let mut buses: BTreeMap<(String, String, String), Vec<BusBit>> = BTreeMap::new();
+    for t in tails.iter().filter(|t| t.clean) {
+        let Some(sc) = t.src_cell else { continue };
+        let src = nm.get(t.src);
+        let sb = base_name(src);
+        if sb.len() == src.len() {
+            continue;
         }
+        let Ok(i) = src[sb.len() + 1..src.len() - 1].parse::<i64>() else {
+            continue;
+        };
+        buses
+            .entry((
+                sb.to_string(),
+                base_name(nm.get(t.dest)).to_string(),
+                nm.get(t.sdom).to_string(),
+            ))
+            .or_default()
+            .push((i, sc, t.src, t.dest, t.first));
+    }
+    let mut gray_tail: BTreeMap<u32, String> = BTreeMap::new();
+    let mut s06: Vec<Finding> = Vec::new();
+    let mut gray_ptrs: Vec<GrayPtr> = Vec::new();
+    for ((sb, db, sdom), mut v) in buses {
+        v.sort_by_key(|x| x.0);
+        let bits: Vec<(i64, u32)> = v.iter().map(|x| (x.0, x.1)).collect();
+        if bits.len() < 2 {
+            continue;
+        }
+        let gray = gray_coded(sir, &bits);
+        // the destination name is that of the first stage
+        let dloc = sir.cell_loc(v[0].4);
+        res.buses.push(Bus {
+            source: sb.clone(),
+            dest: db.clone(),
+            sdom: sdom.clone(),
+            src_cells: bits.iter().map(|b| b.1).collect(),
+            loc: dloc,
+            gray_structural: gray,
+        });
+        if !gray {
+            continue;
+        }
+        let gkey = format!("{sb} -> {db}");
+        for x in &v {
+            if let Some(t) = tails.iter().find(|t| t.src == x.2 && t.dest == x.3) {
+                gray_tail.insert(t.cell, gkey.clone());
+            }
+        }
+        let (g, _) = group_id(&sb, &db, &sdom, "", "CDC-S06");
+        let loc = sir.cell_loc(v[0].4);
+        gray_ptrs.push(GrayPtr {
+            name: sb.clone(),
+            sdom: sdom.clone(),
+            ddom: clock_label(d, v[0].4),
+            cone: {
+                let roots: Vec<u32> = bits.iter().map(|b| sir.net_of(b.1, Role::D)).collect();
+                let lbl = sdom.clone();
+                let mut c = flop_leaves(sir, d, &roots, &|f| clock_label(d, f) == lbl);
+                c.extend(bits.iter().map(|b| b.1));
+                c
+            },
+        });
+        s06.push(Finding {
+            diag: Diag::info("CDC-S06", loc, format!("{}-bit bus '{sb}' is gray-coded at the source and synchronized bit-by-bit into '{db}'", v.len())).with_objects(vec![sb.clone(), db.clone()]),
+            group: Some(g),
+            waiver: None,
+        });
+    }
+
+    // data-hold (MCP / handshake) captures
+    for p in &pending {
+        let out = decide_hold(sir, d, p, &sync_first);
         res.findings.extend(out.findings);
         res.crossings.extend(out.crossings);
         captures.extend(out.capture);
     }
+
+    // reads through a destination-domain select: asynchronous FIFOs, or
+    // data captures without a synchronizer
+    let mut fifo_used = vec![false; d.fifo_decls.len()];
+    // (memory, receiver register) -> (group, loc, source domain, dest domain, why, bits)
+    type FifoGroup = (Fingerprint, Loc, String, String, String, usize);
+    let mut fifo_groups: BTreeMap<(String, String), FifoGroup> = BTreeMap::new();
+    let mut mem_writers: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+    for r in reads {
+        let mut fifo: Option<(String, String, String)> = None;
+        if let Some((mem, sl)) = read_memory(sir, &r) {
+            let mut declared = false;
+            for (k, (g, _)) in d.fifo_decls.iter().enumerate() {
+                if glob_match(g, &mem) || glob_match(rdc::register_name(g), &mem) {
+                    fifo_used[k] = true;
+                    declared = true;
+                }
+            }
+            if declared {
+                fifo = Some((mem, sl, "declared by q3_cdc_fifo".to_string()));
+            } else {
+                let w = mem_writers
+                    .entry(mem.clone())
+                    .or_insert_with(|| memory_writers(sir, d, &mem, &sl));
+                let ddom = r.e.ddom.as_str();
+                let rd = flop_leaves(sir, d, &r.sels, &|f| clock_label(d, f) == ddom);
+                let wp = gray_ptrs
+                    .iter()
+                    .find(|g| g.sdom == sl && g.ddom == ddom && !g.cone.is_disjoint(w));
+                let rp = gray_ptrs
+                    .iter()
+                    .find(|g| g.sdom == ddom && g.ddom == sl && !g.cone.is_disjoint(&rd));
+                if let (Some(wp), Some(rp)) = (wp, rp) {
+                    let why = format!(
+                        "write pointer '{}' and read pointer '{}' cross through gray-coded synchronizers",
+                        wp.name, rp.name
+                    );
+                    fifo = Some((mem, sl, why));
+                }
+            }
+        }
+        match (fifo, r.hold_ctl) {
+            (Some((mem, sl, why)), _) => {
+                let dreg = rdc::register_name(&r.e.dest).to_string();
+                let (g, _) = group_id(&mem, &dreg, &sl, &r.e.ddom, "CDC-S07");
+                fifo_groups
+                    .entry((mem, dreg))
+                    .or_insert((g, r.e.loc, sl, r.e.ddom.clone(), why, 0))
+                    .5 += 1;
+                for (src, sclk, dclk) in &r.e.crossing {
+                    res.crossings.push(Crossing {
+                        source: src.clone(),
+                        dest: r.e.dest.clone(),
+                        source_clock: sclk.clone(),
+                        dest_clock: dclk.clone(),
+                        verdict: "SAFE_STRUCT",
+                        scheme: Some("fifo"),
+                        stages: 0,
+                        rule: "CDC-S07",
+                        group: g,
+                        template: Some(Template::Fifo),
+                    });
+                }
+            }
+            (None, Some(ctl)) => {
+                let p = Pending {
+                    e: r.e,
+                    ctl,
+                    sdoms: r.sdoms,
+                    m01: r.m01,
+                };
+                let out = decide_hold(sir, d, &p, &sync_first);
+                res.findings.extend(out.findings);
+                res.crossings.extend(out.crossings);
+                captures.extend(out.capture);
+            }
+            (None, None) => {
+                let mut out = DestOut::default();
+                emit(
+                    &r.e,
+                    &["CDC-U01"],
+                    None,
+                    0,
+                    "read through a destination-domain select (memory or multiplexer), not a synchronizer",
+                    &mut out,
+                );
+                res.findings.extend(out.findings);
+                res.crossings.extend(out.crossings);
+                captures.extend(out.capture);
+            }
+        }
+    }
+    for ((mem, dreg), (g, loc, sl, ddom, why, n)) in fifo_groups {
+        res.findings.push(Finding {
+            diag: Diag::info(
+                "CDC-S07",
+                loc,
+                format!("asynchronous FIFO: memory '{mem}' written in '{sl}' is read into '{dreg}' in '{ddom}' ({n} bit(s)); {why}"),
+            )
+            .with_objects(vec![mem, dreg]),
+            group: Some(g),
+            waiver: None,
+        });
+    }
+    for (k, (g, loc)) in d.fifo_decls.iter().enumerate() {
+        if !fifo_used[k] {
+            res.findings.push(Finding {
+                diag: Diag::warning(
+                    "SDC-W01",
+                    *loc,
+                    format!("q3_cdc_fifo memory '{g}' matches no memory read across clock domains"),
+                )
+                .with_objects(vec![g.clone()]),
+                group: None,
+                waiver: None,
+            });
+        }
+    }
+    res.findings.extend(s06);
     captures.sort();
     captures.dedup();
     // τ and σ are independent passes: run them side by side when allowed
@@ -1572,63 +2206,6 @@ pub fn analyze(sir: &Sir, d: &Domains, threads: usize) -> CdcResult {
         })
         .collect();
     res.chains.sort_by_key(|c| c.first);
-
-    // gray-coded buses: clean NFF crossings grouped by (source vector, dest vector, domains)
-    let mut buses: BTreeMap<(String, String, String), Vec<BusBit>> = BTreeMap::new();
-    for t in tails.iter().filter(|t| t.clean) {
-        let Some(sc) = t.src_cell else { continue };
-        let src = nm.get(t.src);
-        let sb = base_name(src);
-        if sb.len() == src.len() {
-            continue;
-        }
-        let Ok(i) = src[sb.len() + 1..src.len() - 1].parse::<i64>() else {
-            continue;
-        };
-        buses
-            .entry((
-                sb.to_string(),
-                base_name(nm.get(t.dest)).to_string(),
-                nm.get(t.sdom).to_string(),
-            ))
-            .or_default()
-            .push((i, sc, t.src, t.dest, t.first));
-    }
-    let mut gray_tail: BTreeMap<u32, String> = BTreeMap::new();
-    for ((sb, db, sdom), mut v) in buses {
-        v.sort_by_key(|x| x.0);
-        let bits: Vec<(i64, u32)> = v.iter().map(|x| (x.0, x.1)).collect();
-        if bits.len() < 2 {
-            continue;
-        }
-        let gray = gray_coded(sir, &bits);
-        // the destination name is that of the first stage
-        let dloc = sir.cell_loc(v[0].4);
-        res.buses.push(Bus {
-            source: sb.clone(),
-            dest: db.clone(),
-            sdom: sdom.clone(),
-            src_cells: bits.iter().map(|b| b.1).collect(),
-            loc: dloc,
-            gray_structural: gray,
-        });
-        if !gray {
-            continue;
-        }
-        let gkey = format!("{sb} -> {db}");
-        for x in &v {
-            if let Some(t) = tails.iter().find(|t| t.src == x.2 && t.dest == x.3) {
-                gray_tail.insert(t.cell, gkey.clone());
-            }
-        }
-        let (g, _) = group_id(&sb, &db, &sdom, "", "CDC-S06");
-        let loc = sir.cell_loc(v[0].4);
-        res.findings.push(Finding {
-            diag: Diag::info("CDC-S06", loc, format!("{}-bit bus '{sb}' is gray-coded at the source and synchronized bit-by-bit into '{db}'", v.len())).with_objects(vec![sb.clone(), db.clone()]),
-            group: Some(g),
-            waiver: None,
-        });
-    }
 
     // reconvergence of separately synchronized signals: σ of the taint
     // (synchronizer outputs reaching a data input through logic)
