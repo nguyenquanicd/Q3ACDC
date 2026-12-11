@@ -9,6 +9,7 @@ mod marks;
 pub mod mtbf;
 pub mod rdc;
 pub mod scheme;
+pub mod sdcv;
 pub mod taint;
 
 use q3acdc_base::intern::{Interner, Sym};
@@ -127,6 +128,9 @@ pub struct CdcResult {
     pub chains: Vec<Chain0>,
     /// Certificates of the templates the safe crossings inherit (filled by the caller).
     pub templates: Vec<TemplateCert>,
+    /// Data-hold captures (CDC-S05): (capture cell, synchronizer latency of
+    /// the qualifier in flops, first stage included).
+    pub hold_latency: Vec<(u32, u32)>,
 }
 
 /// A recognised synchronizer: first stage, last stage, stage count and the
@@ -613,6 +617,8 @@ struct DestOut {
     /// A read through a destination-domain select, decided once the
     /// synchronized pointers are known.
     read: Option<Read>,
+    /// A data-hold capture and its qualifier's synchronizer latency.
+    hold_latency: Option<(u32, u32)>,
 }
 
 impl DestOut {
@@ -627,6 +633,7 @@ impl DestOut {
             && self.pending.is_none()
             && self.capture.is_none()
             && self.read.is_none()
+            && self.hold_latency.is_none()
     }
 }
 
@@ -1460,7 +1467,9 @@ fn decide_hold(
         &p.sdoms,
         &p.e.ddom,
     ) {
-        Ok(q) => {
+        Ok((q, depth)) => {
+            // the qualifier is `depth` flops after the first stage
+            out.hold_latency = Some((p.e.cell, depth + 1));
             let mut em = vec!["CDC-S05"];
             if p.m01 {
                 em.push("CDC-M01");
@@ -1604,7 +1613,7 @@ fn mcp_control(
     sync_first: &BTreeMap<u32, Vec<String>>,
     sdoms: &[String],
     ddom: &str,
-) -> Result<String, String> {
+) -> Result<(String, u32), String> {
     let ctl_name = sir.net_name(ctl);
     let mut dest_clocks: Vec<u32> = dest_key.iter().map(|e| e.0).collect();
     dest_clocks.sort();
@@ -1666,6 +1675,7 @@ fn mcp_control(
         ));
     };
     let qualifier = best.1.clone();
+    let best_depth = best.0;
     let held: Vec<(String, String)> = leaves
         .iter()
         .filter_map(|n| match &memo[n] {
@@ -1674,7 +1684,7 @@ fn mcp_control(
         })
         .collect();
     if held.is_empty() {
-        return Ok(qualifier);
+        return Ok((qualifier, best_depth));
     }
     // a held register from a domain no qualifier is synchronized from
     if let Some((name, _)) = held
@@ -1700,7 +1710,7 @@ fn mcp_control(
             .min_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)))
             && only_dest
         {
-            return Ok(q.1.clone());
+            return Ok((q.1.clone(), q.0));
         }
     }
     Err(format!(
@@ -2054,6 +2064,7 @@ pub fn analyze(sir: &Sir, d: &Domains, threads: usize) -> CdcResult {
     // data-hold (MCP / handshake) captures
     for p in &pending {
         let out = decide_hold(sir, d, p, &sync_first);
+        res.hold_latency.extend(out.hold_latency);
         res.findings.extend(out.findings);
         res.crossings.extend(out.crossings);
         captures.extend(out.capture);
@@ -2130,6 +2141,7 @@ pub fn analyze(sir: &Sir, d: &Domains, threads: usize) -> CdcResult {
                     m01: r.m01,
                 };
                 let out = decide_hold(sir, d, &p, &sync_first);
+                res.hold_latency.extend(out.hold_latency);
                 res.findings.extend(out.findings);
                 res.crossings.extend(out.crossings);
                 captures.extend(out.capture);

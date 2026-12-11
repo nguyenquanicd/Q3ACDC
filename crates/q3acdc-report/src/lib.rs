@@ -103,6 +103,41 @@ pub const RULES: &[(&str, Severity, &str)] = &[
         Severity::Info,
         "Command ignored: no CDC effect in P0",
     ),
+    (
+        "SDC-V01",
+        Severity::Warning,
+        "Asynchronous crossing without false path, -datapath_only max delay or asynchronous clock group",
+    ),
+    (
+        "SDC-V02",
+        Severity::Warning,
+        "False path or multicycle path covers a synchronous path that is not a crossing",
+    ),
+    (
+        "SDC-V03",
+        Severity::Error,
+        "Timing exception inside a synchronizer (between stages or to its load)",
+    ),
+    (
+        "SDC-V04",
+        Severity::Warning,
+        "Gray, FIFO pointer or data-hold bus crossing without set_max_delay -datapath_only",
+    ),
+    (
+        "SDC-V05",
+        Severity::Warning,
+        "Multicycle path on a data-hold crossing shorter than the qualifier synchronizer latency",
+    ),
+    (
+        "SDC-V06",
+        Severity::Info,
+        "Timing exception matches no path",
+    ),
+    (
+        "SDC-V07",
+        Severity::Info,
+        "Clock-to-clock false path in one direction only",
+    ),
     ("CON-E01", Severity::Error, "Invalid q3_cdc_* command"),
     ("CON-W01", Severity::Warning, "Waiver matches no finding"),
     (

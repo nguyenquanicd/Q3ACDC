@@ -263,9 +263,11 @@ fn slash_comments(kind: &FileKind) -> bool {
 }
 
 fn is_input_rule(r: &str) -> bool {
+    // SDC-V*: constraint validation findings (design-level, not input errors)
     ["INP-", "NET-", "LIB-", "SDC-", "CON-", "HDL-", "MODEL-"]
         .iter()
         .any(|p| r.starts_with(p))
+        && !r.starts_with("SDC-V")
         // Accellera CDC file errors (ACC-E20.. are integration findings)
         || r.strip_prefix("ACC-E").and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n < 20)
 }
@@ -343,6 +345,8 @@ fn finish(mut o: Outcome, diags: Vec<Diag>, extra: Vec<Finding>) -> Outcome {
             && (f.diag.rule.starts_with("CLK-")
                 || f.diag.rule.starts_with("CDC-")
                 || f.diag.rule.starts_with("RDC-")
+                // an exception inside a synchronizer (SDC-V03)
+                || f.diag.rule.starts_with("SDC-V")
                 // IP integration findings (Accellera CDC abstractions)
                 || f.diag.rule.starts_with("ACC-E2"))
     }) {
@@ -940,6 +944,8 @@ pub fn run_with_cache(
     tm.mark("cdc");
     // the findings move to the outcome's list (nothing reads them in `cdc` after)
     let mut extra = std::mem::take(&mut cdc.findings);
+    // SDC constraint validation (SDC-V01..V06): reports only
+    extra.extend(q3acdc_cdc::sdcv::validate(&sir, &dom, &cons, &cdc));
     if !ip_mods.is_empty() {
         extra.extend(q3acdc_cdc::ip::check(&sir, &dom, &ip_mods, &ip_bind));
     }

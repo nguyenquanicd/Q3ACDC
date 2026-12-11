@@ -1,0 +1,5 @@
+q3acdc 1
+top "t"
+rtl "t.sv"
+sdc "clocks.sdc"
+sdc "cboth.sdc"
