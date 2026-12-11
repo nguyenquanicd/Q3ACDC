@@ -3,7 +3,7 @@
 //! same matching as the checker, and append it to a constraint file.
 
 use crate::{Finding, Report};
-use q3acdc_text::glob::glob_match;
+use q3acdc_text::glob::{glob_match, obj_match};
 use std::io::Write as _;
 use std::path::Path;
 
@@ -139,15 +139,15 @@ impl WaiverDraft {
             && self
                 .from
                 .as_ref()
-                .is_none_or(|g| srcs.iter().any(|s| glob_match(g, s)))
+                .is_none_or(|g| srcs.iter().any(|s| obj_match(g, s)))
             && self
                 .to
                 .as_ref()
-                .is_none_or(|g| dest.is_some_and(|d| glob_match(g, d)))
+                .is_none_or(|g| dest.is_some_and(|d| obj_match(g, d)))
             && self
                 .objects
                 .as_ref()
-                .is_none_or(|g| f.objects.iter().any(|s| glob_match(g, s)))
+                .is_none_or(|g| f.objects.iter().any(|s| obj_match(g, s)))
     }
 
     /// Findings the draft would waive that are not waived yet.

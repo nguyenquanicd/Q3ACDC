@@ -17,7 +17,7 @@ use q3acdc_base::par::par_map_sink;
 use q3acdc_base::{Fingerprint, Hasher128};
 use q3acdc_domain::{Domains, PortDomain, Rel};
 use q3acdc_sir::{CellKind, CombOp, NONE, Role, Sir};
-use q3acdc_text::glob::glob_match;
+use q3acdc_text::glob::obj_match;
 use q3acdc_text::{Diag, Loc};
 use scheme::{Matcher, Scheme, through_bufs};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -2082,7 +2082,7 @@ pub fn analyze(sir: &Sir, d: &Domains, threads: usize) -> CdcResult {
         if let Some((mem, sl)) = read_memory(sir, &r) {
             let mut declared = false;
             for (k, (g, _)) in d.fifo_decls.iter().enumerate() {
-                if glob_match(g, &mem) || glob_match(rdc::register_name(g), &mem) {
+                if obj_match(g, &mem) || obj_match(rdc::register_name(g), &mem) {
                     fifo_used[k] = true;
                     declared = true;
                 }

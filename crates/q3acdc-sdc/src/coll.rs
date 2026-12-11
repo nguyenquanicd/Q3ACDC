@@ -266,8 +266,8 @@ fn compare(a: &str, op: Op, b: &str) -> bool {
     match op {
         Op::Eq => eq(),
         Op::Ne => !eq(),
-        Op::Match => glob_match(b, a),
-        Op::NoMatch => !glob_match(b, a),
+        Op::Match => obj_match(b, a),
+        Op::NoMatch => !obj_match(b, a),
         Op::Lt => ord() == Some(Less),
         Op::Le => matches!(ord(), Some(Less | Equal)),
         Op::Gt => ord() == Some(Greater),

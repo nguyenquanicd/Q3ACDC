@@ -3,7 +3,7 @@
 use crate::cons::*;
 use crate::expr;
 use crate::list;
-use q3acdc_text::glob::glob_match;
+use q3acdc_text::glob::{glob_match, obj_match};
 use q3acdc_text::{Diag, Loc};
 use std::collections::BTreeMap;
 
@@ -913,7 +913,7 @@ impl<'a> Interp<'a> {
                     .cons
                     .clocks
                     .iter()
-                    .filter(|c| glob_match(p, &c.name))
+                    .filter(|c| obj_match(p, &c.name))
                     .map(|c| c.name.clone())
                     .collect(),
             };
@@ -1022,6 +1022,21 @@ impl<'a> Interp<'a> {
         Ok(out)
     }
 
+    /// A constraint command whose object arguments resolve to nothing has no
+    /// effect at all: SDC-E04 in strict mode, SDC-W05 in lenient mode, naming
+    /// the command (each pattern that matched nothing also has its SDC-W01).
+    fn no_target(&mut self, cmd: &str, items: &[String], found: usize, line: u32) {
+        if found > 0 || items.is_empty() {
+            return;
+        }
+        let msg = format!("{cmd} applies to no object; the constraint has no effect");
+        let d = match self.mode {
+            SdcMode::Strict => Diag::error("SDC-E04", self.loc(line), msg),
+            SdcMode::Lenient => Diag::warning("SDC-W05", self.loc(line), msg),
+        };
+        self.diags.push(d.with_objects(vec![cmd.to_string()]));
+    }
+
     fn clock_names(&self, items: &[String], line: u32) -> Result<Vec<String>, Diag> {
         let mut out = Vec::new();
         for it in items {
@@ -1098,6 +1113,9 @@ impl<'a> Interp<'a> {
             ));
         }
         let targets = self.objects(&pos, ObjKind::Port, line)?;
+        if !pos.is_empty() {
+            self.no_target("create_clock", &pos, targets.len(), line);
+        }
         let name = match o.get("-name").and_then(|v| v.first()) {
             Some(n) => n.clone(),
             None => match targets.first() {
@@ -1183,6 +1201,7 @@ impl<'a> Interp<'a> {
             None => None,
         };
         let targets = self.objects(&pos, ObjKind::Pin, line)?;
+        self.no_target("create_generated_clock", &pos, targets.len(), line);
         if targets.is_empty() {
             return Err(Diag::error(
                 "SDC-E03",
@@ -1287,6 +1306,7 @@ impl<'a> Interp<'a> {
                 objs.extend(self.objects(&[e], kind, line)?);
             }
         }
+        self.no_target("set_case_analysis", &args[1..], objs.len(), line);
         for obj in objs {
             self.cons.case_analysis.push(CaseAnalysis {
                 value,
@@ -1306,6 +1326,7 @@ impl<'a> Interp<'a> {
             ));
         }
         let objs = self.objects(args, ObjKind::Net, line)?;
+        self.no_target("q3_cdc_static", args, objs.len(), line);
         for obj in objs {
             self.cons.statics.push(StaticDecl {
                 obj,
@@ -1331,6 +1352,7 @@ impl<'a> Interp<'a> {
             .map_err(con)?
             .remove(0);
         let objs = self.objects(&pos, ObjKind::Port, line)?;
+        self.no_target("q3_cdc_input_domain", &pos, objs.len(), line);
         for obj in objs {
             if obj.kind != ObjKind::Port {
                 return Err(Diag::error(
@@ -1388,6 +1410,7 @@ impl<'a> Interp<'a> {
         }
         let clock = self.clock_names(std::slice::from_ref(clk), line)?.remove(0);
         let objs = self.objects(&pos[1..], ObjKind::Port, line)?;
+        self.no_target("set_input_delay", &pos[1..], objs.len(), line);
         for obj in objs {
             if obj.kind != ObjKind::Port {
                 continue;

@@ -2,7 +2,7 @@
 
 use q3acdc_base::FastMap as HashMap;
 use q3acdc_sdc::ObjectDb;
-use q3acdc_text::glob::glob_match;
+use q3acdc_text::glob::obj_match;
 use q3acdc_text::{Loc, LocTable};
 
 pub use crate::names::{Interner, Names, Sym};
@@ -569,7 +569,7 @@ fn query<'a>(
     let mut out: Vec<String> = names
         .filter(|int| {
             let sdc = alias.get(*int).map_or(*int, |s| s.as_str());
-            glob_match(pattern, sdc) || (hier && glob_match(pattern, leaf(sdc)))
+            obj_match(pattern, sdc) || (hier && obj_match(pattern, leaf(sdc)))
         })
         .map(str::to_string)
         .collect();
@@ -583,7 +583,7 @@ impl ObjectDb for Sir {
         let mut out = Vec::new();
         for (name, _, _) in &self.ports {
             let base = name.split('[').next().unwrap_or(name);
-            if (glob_match(pattern, name) || glob_match(pattern, base)) && !out.contains(name) {
+            if (obj_match(pattern, name) || obj_match(pattern, base)) && !out.contains(name) {
                 out.push(name.clone());
             }
         }
@@ -614,7 +614,7 @@ impl ObjectDb for Sir {
                 }
                 let pn = self.sym(pin.name());
                 let sdc = format!("{sdc_cell}/{pn}");
-                if glob_match(pattern, &sdc) || (hier && glob_match(pattern, leaf(&sdc))) {
+                if obj_match(pattern, &sdc) || (hier && obj_match(pattern, leaf(&sdc))) {
                     out.push(format!("{name}/{pn}"));
                 }
             }

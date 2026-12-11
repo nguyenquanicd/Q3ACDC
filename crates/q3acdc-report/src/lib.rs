@@ -143,6 +143,16 @@ pub const RULES: &[(&str, Severity, &str)] = &[
         Severity::Info,
         "set_case_analysis rising/falling treated as a constant",
     ),
+    (
+        "SDC-E04",
+        Severity::Error,
+        "Constraint command applies to no object (strict mode)",
+    ),
+    (
+        "SDC-W05",
+        Severity::Warning,
+        "Constraint command applies to no object (lenient mode)",
+    ),
     ("CON-E01", Severity::Error, "Invalid q3_cdc_* command"),
     ("CON-W01", Severity::Warning, "Waiver matches no finding"),
     (

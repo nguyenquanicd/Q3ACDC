@@ -1,0 +1,7 @@
+{ "exit_code": 1, "crossings": 4, "groups": 4, "findings": [
+  {"rule": "CDC-U02", "objects": ["d[0]", "q[0]"]},
+  {"rule": "CDC-U02", "objects": ["d[2]", "q[2]"]},
+  {"rule": "CDC-U02", "objects": ["d[3]", "q[3]"]},
+  {"rule": "CDC-U02", "objects": ["d[1]", "q[1]"]},
+  {"rule": "SDC-W01", "objects": ["dd[*]"]},
+  {"rule": "SDC-W05", "objects": ["set_input_delay"]} ] }

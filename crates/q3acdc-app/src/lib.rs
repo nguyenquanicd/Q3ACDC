@@ -17,7 +17,7 @@ use q3acdc_netlist::{Library, SourceFile, parse_liberty, parse_netlist_par};
 use q3acdc_report::{InputFile, OptionsView, ReportData};
 use q3acdc_sdc::{Constraints, Interp, SdcMode};
 use q3acdc_sir::{ElabInput, Sir, elaborate, elaborate_consuming};
-use q3acdc_text::glob::glob_match;
+use q3acdc_text::glob::{glob_match, obj_match};
 use q3acdc_text::json::Json;
 use q3acdc_text::{Diag, Loc, Severity};
 use std::collections::BTreeMap;
@@ -378,13 +378,13 @@ fn apply_waivers(o: &mut Outcome) {
             let ok = glob_match(&w.rule, f.diag.rule)
                 && w.from
                     .as_ref()
-                    .is_none_or(|g| srcs.iter().any(|s| glob_match(g, s)))
+                    .is_none_or(|g| srcs.iter().any(|s| obj_match(g, s)))
                 && w.to
                     .as_ref()
-                    .is_none_or(|g| dest.is_some_and(|d| glob_match(g, d)))
+                    .is_none_or(|g| dest.is_some_and(|d| obj_match(g, d)))
                 && w.objects
                     .as_ref()
-                    .is_none_or(|g| objs.iter().any(|s| glob_match(g, s)));
+                    .is_none_or(|g| objs.iter().any(|s| obj_match(g, s)));
             if ok {
                 f.waiver = Some(i as u32);
                 used[i] = true;

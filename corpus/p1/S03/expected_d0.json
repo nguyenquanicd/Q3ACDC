@@ -1,0 +1,2 @@
+{ "exit_code": 1, "crossings": 1, "groups": 1, "findings": [
+  {"rule": "CDC-U01", "objects": ["d0", "q0"]} ] }
