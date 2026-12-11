@@ -2370,5 +2370,22 @@ mod tests {
         assert_eq!(super::base_name("a.b"), "a.b");
         assert_eq!(super::base_name("a[x]"), "a[x]");
         assert_eq!(super::base_name("a[]"), "a[]");
+        // a bus is the word: one trailing index (the bit) is stripped
+        assert_eq!(super::base_name("mem[2][5]"), "mem[2]");
+        assert_eq!(super::base_name("m[1][2][3]"), "m[1][2]");
+    }
+
+    #[test]
+    fn register_names_strip_every_trailing_index() {
+        use super::rdc::register_name;
+        // a vector bit, a memory word bit, a bit of a word of a 3-D memory
+        assert_eq!(register_name("r[3]"), "r");
+        assert_eq!(register_name("mem[2][5]"), "mem");
+        assert_eq!(register_name("m[1][2][3]"), "m");
+        assert_eq!(register_name("m[0][1][2][7]"), "m");
+        // generate-scope and instance indices before the name stay
+        assert_eq!(register_name("g[1].u.m[0][2][3]"), "g[1].u.m");
+        assert_eq!(register_name("u[1].q[0]"), "u[1].q");
+        assert_eq!(register_name("a[x]"), "a[x]");
     }
 }

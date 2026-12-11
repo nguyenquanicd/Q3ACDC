@@ -10,6 +10,9 @@
 //! Block-local variables are nets named `<block>.<name>` (an unnamed block
 //! is `$blk<line>`); a variable-base `+:`/`-:` on the left-hand side is a
 //! per-bit decoder; generate `case` is lowered like generate `if`.
+//! A memory may have several unpacked dimensions: each word is a variable
+//! `m[i][j]` and each sub-array `m[i]` an array variable; an array port is
+//! one netlist port per word.
 //! Simulation-only code is left out with a warning (HDL-W10, HDL-W11).
 
 use crate::ast::*;
@@ -39,6 +42,9 @@ pub struct PortInfo {
     pub name: String,
     pub dir: Dir,
     pub width: usize,
+    /// Unpacked dimensions of an array port (declared bounds, outermost
+    /// first); its netlist ports are the words `name[i][j]...`.
+    pub dims: Vec<(i64, i64)>,
 }
 
 /// Port order of modules that are not RTL (netlist modules, Liberty cells, primitives).
@@ -291,20 +297,100 @@ pub fn lower_design(
     (cx.out, cx.diags, cx.attrs)
 }
 
-/// A constant unpacked parameter array: element values by index
-/// `lo..=hi` (ascending), each `width` bits.
+/// A constant unpacked parameter array: declared bounds of each dimension
+/// (outermost first) and the element values, row-major over ascending
+/// indices, each `width` bits.
 #[derive(Clone, Debug)]
 struct CArray {
-    lo: i64,
+    dims: Vec<(i64, i64)>,
     width: usize,
     vals: Vec<i128>,
 }
 
 impl CArray {
-    fn get(&self, idx: i128) -> Option<i128> {
-        let k = usize::try_from(idx - self.lo as i128).ok()?;
-        self.vals.get(k).copied()
+    /// Element at one index per dimension.
+    fn get(&self, idx: &[i128]) -> Option<i128> {
+        if idx.len() != self.dims.len() {
+            return None;
+        }
+        let mut p: usize = 0;
+        for (&(a, b), &i) in self.dims.iter().zip(idx) {
+            let (lo, hi) = (a.min(b) as i128, a.max(b) as i128);
+            if i < lo || i > hi {
+                return None;
+            }
+            p = p * (hi - lo + 1) as usize + (i - lo) as usize;
+        }
+        self.vals.get(p).copied()
     }
+}
+
+/// Number of elements of dimensions `dims` (saturating).
+fn dims_count(dims: &[(i64, i64)]) -> u128 {
+    dims.iter().fold(1u128, |n, &(a, b)| {
+        n.saturating_mul((a - b).unsigned_abs() as u128 + 1)
+    })
+}
+
+/// Same unpacked shape: as many dimensions, each of the same size.
+fn same_shape(a: &[(i64, i64)], b: &[(i64, i64)]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| (x.0 - x.1).abs() == (y.0 - y.1).abs())
+}
+
+/// An unpacked shape as written with sizes: `[4][2]`.
+fn shape_text(dims: &[(i64, i64)]) -> String {
+    dims.iter()
+        .map(|&(a, b)| format!("[{}]", (a - b).unsigned_abs() + 1))
+        .collect()
+}
+
+/// `e` as an index chain `n[i][j]...`: the root name and its loc, and the
+/// indices, leftmost first.
+fn index_chain(e: &Expr) -> Option<(&str, Loc, Vec<&Expr>)> {
+    let mut idx = Vec::new();
+    let mut e = e;
+    while let Expr::Index(b, i, _) = e {
+        idx.push(&**i);
+        e = b;
+    }
+    let Expr::Id(n, l) = e else { return None };
+    idx.reverse();
+    Some((n, *l, idx))
+}
+
+/// The elements of array-valued `e` of shape `dims`, each as an index
+/// chain on `e`, row-major from the left bound of every dimension.
+fn elem_exprs(e: &Expr, dims: &[(i64, i64)]) -> Vec<Expr> {
+    let Some((&(a, b), rest)) = dims.split_first() else {
+        return vec![e.clone()];
+    };
+    let l = *e.loc();
+    bound_order(a, b)
+        .flat_map(|i| {
+            let w = Expr::Index(Box::new(e.clone()), Box::new(num(i, &l)), l);
+            elem_exprs(&w, rest)
+        })
+        .collect()
+}
+
+/// Names of the elements `base[i][j]...` of shape `dims`, in the order of
+/// `elem_exprs`.
+fn elem_names(base: &str, dims: &[(i64, i64)]) -> Vec<String> {
+    let Some((&(a, b), rest)) = dims.split_first() else {
+        return vec![base.to_string()];
+    };
+    bound_order(a, b)
+        .flat_map(|i| elem_names(&format!("{base}[{i}]"), rest))
+        .collect()
+}
+
+/// The value of one index of an array access: constant or bits.
+enum IdxVal {
+    Const(i128),
+    Bits(Vec<B>),
 }
 
 impl<'a> Ctx<'a> {
@@ -344,7 +430,7 @@ impl<'a> Ctx<'a> {
         let n_header = m.params.len();
         for (k, p) in all_params.iter().enumerate() {
             let again = k >= n_header && p.local;
-            if p.array.is_some() {
+            if !p.array.is_empty() {
                 if !p.local && overrides.iter().any(|o| o.0 == p.name) {
                     ml.err(
                         "HDL-E02",
@@ -517,7 +603,7 @@ impl<'c, 'a> ML<'c, 'a> {
             _ => None,
         }));
         for p in all {
-            if p.array.is_some() {
+            if !p.array.is_empty() {
                 let k = self.scoped(&p.name);
                 self.param_array(p, k);
                 continue;
@@ -694,7 +780,7 @@ impl<'c, 'a> ML<'c, 'a> {
             let mut local: Vec<String> = Vec::new();
             for it in &pk.items {
                 match it {
-                    Item::Param(p) if p.array.is_some() => {
+                    Item::Param(p) if !p.array.is_empty() => {
                         self.param_array(p, p.name.clone());
                         let a = self.carrays[&p.name].clone();
                         self.carrays.insert(format!("{pfx}{}", p.name), a);
@@ -789,15 +875,19 @@ impl<'c, 'a> ML<'c, 'a> {
         }
     }
 
-    /// Evaluate an unpacked parameter array `P [lo:hi] = '{a, b, ...}` (or
-    /// `'{default: v}`) into `carrays[key]`.
+    /// Evaluate an unpacked parameter array `P [lo:hi][..] = '{a, b, ...}`
+    /// (nested patterns for several dimensions, or `'{default: v}`) into
+    /// `carrays[key]`.
     fn param_array(&mut self, p: &ParamDecl, key: String) {
-        let Some((a, b)) = self.eval_range(&p.array, &p.loc) else {
-            return;
-        };
+        let mut dims = Vec::new();
+        for r in &p.array {
+            let Some(d) = self.eval_range(&Some(r.clone()), &p.loc) else {
+                return;
+            };
+            dims.push(d);
+        }
         let width = self.param_width(&p.range);
-        let (lo, hi) = (a.min(b), a.max(b));
-        let n = (hi - lo) as usize + 1;
+        let n = dims_count(&dims);
         if n > 1 << 20 {
             self.err(
                 "HDL-E05",
@@ -806,14 +896,7 @@ impl<'c, 'a> ML<'c, 'a> {
             );
             return;
         }
-        let mut vals = vec![0i128; n];
-        let mask = |v: i128| {
-            if width >= 127 {
-                v
-            } else {
-                v & ((1i128 << width) - 1)
-            }
-        };
+        let mut vals = vec![0i128; n as usize];
         match &p.value {
             Expr::Pattern(pat, l) => {
                 // the first positional item goes to the left bound of the declared range
@@ -825,24 +908,7 @@ impl<'c, 'a> ML<'c, 'a> {
                     vrange,
                     ..TypeInfo::default()
                 };
-                let slots: Vec<Slot> = bound_order(a, b)
-                    .map(|i| Slot {
-                        idx: Some(i),
-                        name: None,
-                        ty: ety.clone(),
-                    })
-                    .collect();
-                if let Some(items) = self.pattern_values(pat, l, &slots) {
-                    for (s, it) in slots.iter().zip(items) {
-                        let e = self.slot_value(&it, &s.ty);
-                        match self.const_eval(&e) {
-                            Some(v) => vals[(s.idx.unwrap_or(lo) - lo) as usize] = mask(v),
-                            None => {
-                                self.err("HDL-E05", it.loc(), "parameter value must be constant")
-                            }
-                        }
-                    }
-                }
+                self.carray_fill(&mut vals, &dims, 0, pat, l, &ety, &p.name);
             }
             e => self.err(
                 "HDL-E02",
@@ -853,7 +919,119 @@ impl<'c, 'a> ML<'c, 'a> {
                 ),
             ),
         }
-        self.carrays.insert(key, CArray { lo, width, vals });
+        self.carrays.insert(key, CArray { dims, width, vals });
+    }
+
+    /// Fill the elements of a parameter array below flat offset `base` from
+    /// pattern `pat` over dimensions `dims` (a nested pattern per sub-array).
+    #[allow(clippy::too_many_arguments)]
+    fn carray_fill(
+        &mut self,
+        vals: &mut [i128],
+        dims: &[(i64, i64)],
+        base: usize,
+        pat: &Pattern,
+        l: &Loc,
+        ety: &TypeInfo,
+        name: &str,
+    ) {
+        let Some((&(a, b), rest)) = dims.split_first() else {
+            return;
+        };
+        let lo = a.min(b);
+        let inner = dims_count(rest) as usize;
+        let sub = !rest.is_empty();
+        let (ty, pat) = if sub {
+            (TypeInfo::default(), self.nest_default(pat, l))
+        } else {
+            (ety.clone(), pat.clone())
+        };
+        let slots: Vec<Slot> = bound_order(a, b)
+            .map(|i| Slot {
+                idx: Some(i),
+                name: None,
+                ty: ty.clone(),
+            })
+            .collect();
+        let width = ety.width;
+        let mask = |v: i128| {
+            if width >= 127 {
+                v
+            } else {
+                v & ((1i128 << width) - 1)
+            }
+        };
+        let Some(items) = self.pattern_values(&pat, l, &slots) else {
+            return;
+        };
+        for (s, it) in slots.iter().zip(items) {
+            let off = base + (s.idx.unwrap_or(lo) - lo) as usize * inner;
+            if sub {
+                match &it {
+                    Expr::Pattern(q, ql) => self.carray_fill(vals, rest, off, q, ql, ety, name),
+                    _ => self.err(
+                        "HDL-E05",
+                        it.loc(),
+                        format!(
+                            "an element of parameter array '{name}' is a sub-array: it needs an assignment pattern"
+                        ),
+                    ),
+                }
+                continue;
+            }
+            let e = self.slot_value(&it, &s.ty);
+            match self.const_eval(&e) {
+                Some(v) => vals[off] = mask(v),
+                None => self.err("HDL-E05", it.loc(), "parameter value must be constant"),
+            }
+        }
+    }
+
+    /// Pattern `p` for an array whose elements are sub-arrays: its `default`
+    /// and type keys apply to the words inside every sub-array (IEEE
+    /// 1800-2017 §10.9.1), so they move into a nested `'{type: v, default: x}`
+    /// that becomes the default of each sub-array.
+    fn nest_default(&mut self, p: &Pattern, pl: &Loc) -> Pattern {
+        if p.repl.is_some() {
+            return p.clone();
+        }
+        let mut keep = Vec::new();
+        let mut inner = Vec::new();
+        for (k, v) in &p.items {
+            let to_inner = match k {
+                // a pattern or an array is the value of a whole sub-array
+                PatKey::Default => !matches!(v, Expr::Pattern(..)) && self.arr_shape(v).is_none(),
+                PatKey::Type(_) => true,
+                PatKey::Name(nm) => {
+                    self.resolve_const(nm).is_none()
+                        && self.resolve(nm).is_none()
+                        && self.lookup_type(nm).is_some()
+                }
+                _ => false,
+            };
+            if to_inner {
+                inner.push((k.clone(), v.clone()));
+            } else {
+                keep.push((k.clone(), v.clone()));
+            }
+        }
+        if inner.is_empty() {
+            return p.clone();
+        }
+        keep.push((
+            PatKey::Default,
+            Expr::Pattern(
+                Box::new(Pattern {
+                    items: inner,
+                    repl: None,
+                }),
+                *pl,
+            ),
+        ));
+        Pattern {
+            items: keep,
+            repl: None,
+        }
     }
 
     /// Value of a scalar parameter; an assignment pattern is expanded
@@ -1141,11 +1319,12 @@ impl<'c, 'a> ML<'c, 'a> {
     /// Packed type of an assignment target (None: a memory or a
     /// concatenation, whose shape is not one packed type).
     fn target_type(&mut self, e: &Expr) -> Option<TypeInfo> {
-        if let Expr::Index(b, _, _) = e
-            && let Expr::Id(n, _) = &**b
-            && let Some(f) = self.resolve(n)
-            && self.vars[&f].array.is_some()
+        if matches!(e, Expr::Index(..))
+            && let Some((f, idx)) = self.arr_peel(e)
         {
+            if idx.len() < self.arr_dims(&f).len() {
+                return None;
+            }
             return Some(self.word_type(&f));
         }
         let n0 = self.cx.diags.len();
@@ -1198,62 +1377,445 @@ impl<'c, 'a> ML<'c, 'a> {
         self.expand_pattern(p, pl, &ti)
     }
 
-    /// A whole-memory assignment `mem = '{...}` or `mem = other_mem`: one
-    /// (word, value) pair per word, left bound first. None when `lhs` is not
-    /// a memory.
+    /// A whole-memory or sub-array assignment `mem = '{...}`, `mem =
+    /// other_mem`, `m[i] = '{...}`: one (element, value) pair per element of
+    /// the outermost remaining dimension, left bound first (a sub-array
+    /// element is split again when its pair is assigned). None when `lhs` is
+    /// not an array.
     fn memory_words(&mut self, lhs: &Expr, rhs: &Expr) -> Option<Vec<(Expr, Expr)>> {
-        let Expr::Id(n, l) = lhs else {
-            return None;
-        };
-        let f = self.resolve(n)?;
-        let (a, b) = self.vars[&f].array?;
-        let word = |i: i64| Expr::Index(Box::new(Expr::Id(n.clone(), *l)), Box::new(num(i, l)), *l);
-        match rhs {
-            Expr::Pattern(p, pl) => {
-                let ty = self.word_type(&f);
-                let slots: Vec<Slot> = bound_order(a, b)
-                    .map(|i| Slot {
-                        idx: Some(i),
-                        name: None,
-                        ty: ty.clone(),
-                    })
-                    .collect();
-                let vals = self.pattern_values(p, pl, &slots).unwrap_or_default();
-                Some(
-                    slots
-                        .iter()
-                        .zip(vals)
-                        .map(|(s, v)| (word(s.idx.unwrap_or(a)), v))
-                        .collect(),
-                )
-            }
-            Expr::Id(m, ml) => {
-                let g = self.resolve(m)?;
-                let (c, d) = self.vars[&g].array?;
-                if (a - b).abs() != (c - d).abs() {
-                    self.err(
-                        "HDL-E05",
-                        ml,
-                        format!("memories '{n}' and '{m}' have different sizes"),
-                    );
-                    return Some(Vec::new());
-                }
-                Some(
-                    bound_order(a, b)
-                        .zip(bound_order(c, d))
-                        .map(|(i, j)| {
-                            let src = Expr::Index(
-                                Box::new(Expr::Id(m.clone(), *ml)),
-                                Box::new(num(j, ml)),
-                                *ml,
-                            );
-                            (word(i), src)
-                        })
-                        .collect(),
-                )
-            }
-            _ => None,
+        let (full, idx) = self.arr_peel(lhs)?;
+        let dims = self.arr_dims(&full);
+        let rest = dims[idx.len()..].to_vec();
+        let &(a, b) = rest.first()?;
+        let l = *lhs.loc();
+        let word = |i: i64| Expr::Index(Box::new(lhs.clone()), Box::new(num(i, &l)), l);
+        let sub = rest.len() > 1;
+        if let Expr::Pattern(p, pl) = rhs {
+            let (ty, p) = if sub {
+                (TypeInfo::default(), self.nest_default(p, pl))
+            } else {
+                (self.word_type(&full), (**p).clone())
+            };
+            let slots: Vec<Slot> = bound_order(a, b)
+                .map(|i| Slot {
+                    idx: Some(i),
+                    name: None,
+                    ty: ty.clone(),
+                })
+                .collect();
+            let vals = self.pattern_values(&p, pl, &slots).unwrap_or_default();
+            return Some(
+                slots
+                    .iter()
+                    .zip(vals)
+                    .map(|(s, v)| (word(s.idx.unwrap_or(a)), v))
+                    .collect(),
+            );
         }
+        let Some(rs) = self.arr_shape(rhs) else {
+            if idx.is_empty() {
+                return None;
+            }
+            self.err(
+                "HDL-E05",
+                rhs.loc(),
+                format!(
+                    "a partly indexed memory '{}' is a sub-array {}: assign it an array of that shape or an assignment pattern",
+                    lhs.root().unwrap_or(""),
+                    shape_text(&rest),
+                ),
+            );
+            return Some(Vec::new());
+        };
+        let rl = *rhs.loc();
+        if !same_shape(&rest, &rs) {
+            let (n, m) = (lhs.root().unwrap_or(""), rhs.root().unwrap_or(""));
+            self.err(
+                "HDL-E05",
+                &rl,
+                format!("memories '{n}' and '{m}' have different sizes"),
+            );
+            return Some(Vec::new());
+        }
+        let (c, d) = rs[0];
+        Some(
+            bound_order(a, b)
+                .zip(bound_order(c, d))
+                .map(|(i, j)| {
+                    let src = Expr::Index(Box::new(rhs.clone()), Box::new(num(j, &rl)), rl);
+                    (word(i), src)
+                })
+                .collect(),
+        )
+    }
+
+    /// Unpacked dimensions of array variable `full` (declared bounds,
+    /// outermost first); empty for a word or a plain variable.
+    fn arr_dims(&self, full: &str) -> Vec<(i64, i64)> {
+        let mut out = Vec::new();
+        let mut cur = full.to_string();
+        while let Some((a, b)) = self.vars.get(&cur).and_then(|v| v.array) {
+            out.push((a, b));
+            cur = format!("{cur}[{}]", a.min(b));
+        }
+        out
+    }
+
+    /// `e` as an access to an array variable `m`, `m[i]`, `m[i][j]`: the
+    /// variable and the indices (at most one per dimension).
+    fn arr_peel<'e>(&self, e: &'e Expr) -> Option<(String, Vec<&'e Expr>)> {
+        let (n, _, idx) = index_chain(e)?;
+        let full = self.resolve(n)?;
+        self.vars[&full].array?;
+        (idx.len() <= self.arr_dims(&full).len()).then_some((full, idx))
+    }
+
+    /// `e` as an element access `P[i][j]` of a constant parameter array (an
+    /// index for every dimension): the array's name and the indices.
+    fn carray_peel<'e>(&self, e: &'e Expr) -> Option<(&'e str, Vec<&'e Expr>)> {
+        let (n, _, idx) = index_chain(e)?;
+        let a = self.resolve_carray(n)?;
+        (idx.len() == a.dims.len() && !idx.is_empty()).then_some((n, idx))
+    }
+
+    /// `e` is a partly indexed parameter array `P[i]` (a sub-array).
+    fn carray_partial(&self, e: &Expr) -> bool {
+        index_chain(e).is_some_and(|(n, _, idx)| {
+            self.resolve_carray(n)
+                .is_some_and(|a| !idx.is_empty() && idx.len() < a.dims.len())
+        })
+    }
+
+    /// Remaining unpacked dimensions of an array-valued expression: a
+    /// memory or a parameter array, whole or partly indexed (`m`, `m[i]`).
+    /// None for anything that is not an array.
+    fn arr_shape(&self, e: &Expr) -> Option<Vec<(i64, i64)>> {
+        let (n, _, idx) = index_chain(e)?;
+        let dims = match self.resolve(n) {
+            Some(full) => {
+                self.vars[&full].array?;
+                self.arr_dims(&full)
+            }
+            None => self.resolve_carray(n)?.dims.clone(),
+        };
+        (idx.len() < dims.len()).then(|| dims[idx.len()..].to_vec())
+    }
+
+    /// Words of array variable `full`, row-major from the left bound of
+    /// every dimension.
+    fn arr_leaves(&self, full: &str) -> Vec<String> {
+        let Some((a, b)) = self.vars.get(full).and_then(|v| v.array) else {
+            return vec![full.to_string()];
+        };
+        bound_order(a, b)
+            .flat_map(|i| self.arr_leaves(&format!("{full}[{i}]")))
+            .collect()
+    }
+
+    /// Every element variable below array `full` (sub-arrays and words).
+    fn arr_names(&self, full: &str, out: &mut Vec<String>) {
+        let Some((a, b)) = self.vars.get(full).and_then(|v| v.array) else {
+            return;
+        };
+        for i in a.min(b)..=a.max(b) {
+            let w = format!("{full}[{i}]");
+            out.push(w.clone());
+            self.arr_names(&w, out);
+        }
+    }
+
+    /// Create the element variables of array `full` over `dims`: a
+    /// sub-array is itself an array variable, a word a copy of `proto`.
+    fn make_words(&mut self, full: &str, dims: &[(i64, i64)], proto: &Var) {
+        let Some((&(a, b), rest)) = dims.split_first() else {
+            return;
+        };
+        for w in a.min(b)..=a.max(b) {
+            let name = format!("{full}[{w}]");
+            let mut v = proto.clone();
+            if let Some(&d) = rest.first() {
+                self.make_words(&name, rest, proto);
+                v.array = Some(d);
+            }
+            self.vars.insert(name, v);
+        }
+    }
+
+    /// The index values of an array access, left to right: constants, or
+    /// the bits of a variable index.
+    fn index_values(&mut self, idx: &[&Expr], env: &mut Option<(&mut Env, Mode)>) -> Vec<IdxVal> {
+        let mut out = Vec::with_capacity(idx.len());
+        for i in idx {
+            match self.const_eval(i) {
+                Some(k) => out.push(IdxVal::Const(k)),
+                None => {
+                    let iw = self.self_width(i).max(1);
+                    out.push(IdxVal::Bits(self.ex(i, iw, env)));
+                }
+            }
+        }
+        out
+    }
+
+    /// Read word `full[i][j]...` (an index per remaining dimension): a
+    /// constant index picks the element, a variable one builds a
+    /// compare-and-mux chain over that dimension only. An index out of
+    /// range reads 0.
+    fn arr_read(
+        &mut self,
+        full: &str,
+        iv: &[IdxVal],
+        env: &mut Option<(&mut Env, Mode)>,
+        l: &Loc,
+    ) -> Vec<B> {
+        let width = self.vars[full].width;
+        let Some((first, rest)) = iv.split_first() else {
+            return self.read_var(full, env);
+        };
+        let (lo, hi) = self.vars[full].array.unwrap_or((0, 0));
+        match first {
+            IdxVal::Const(k) => {
+                let word = format!("{full}[{k}]");
+                if !self.vars.contains_key(&word) {
+                    return vec![B::C0; width];
+                }
+                self.arr_read(&word, rest, env, l)
+            }
+            IdxVal::Bits(ib) => {
+                let iw = ib.len();
+                let mut out = vec![B::C0; width];
+                for k in lo.min(hi)..=lo.max(hi) {
+                    let kv: Vec<B> = (0..iw)
+                        .map(|i| if (k >> i) & 1 == 1 { B::C1 } else { B::C0 })
+                        .collect();
+                    let hit = self.eq(ib, &kv, l);
+                    let word = format!("{full}[{k}]");
+                    let wv = self.arr_read(&word, rest, env, l);
+                    out = (0..width)
+                        .map(|i| self.mux(hit, out[i], wv[i], l))
+                        .collect();
+                }
+                out
+            }
+        }
+    }
+
+    /// Read a word access `m[i][j]...` (an index per dimension): the word
+    /// it names when every index is constant (empty: out of range), else
+    /// the first word of the array (for its declared range), and the bits.
+    fn arr_word_read(
+        &mut self,
+        full: &str,
+        idx: &[&Expr],
+        env: &mut Option<(&mut Env, Mode)>,
+        l: &Loc,
+    ) -> (String, Vec<B>) {
+        let iv = self.index_values(idx, env);
+        if iv.iter().all(|v| matches!(v, IdxVal::Const(_))) {
+            let mut w = full.to_string();
+            for v in &iv {
+                if let IdxVal::Const(k) = v {
+                    w.push_str(&format!("[{k}]"));
+                }
+            }
+            if self.vars.contains_key(&w) {
+                let v = self.read_var(&w, env);
+                return (w, v);
+            }
+            return (String::new(), vec![B::C0; self.vars[full].width]);
+        }
+        let v = self.arr_read(full, &iv, env, l);
+        let mut first = full.to_string();
+        for (a, _) in self.arr_dims(full) {
+            first.push_str(&format!("[{a}]"));
+        }
+        (first, v)
+    }
+
+    /// HDL-E05 for a sub-array (a partly indexed memory or parameter array)
+    /// where a value is expected.
+    fn sub_array_value(&mut self, e: &Expr, l: &Loc) {
+        let n = e.root().unwrap_or("");
+        let shape = self.arr_shape(e).unwrap_or_default();
+        self.err(
+            "HDL-E05",
+            l,
+            format!(
+                "a partly indexed '{n}' is a sub-array {}: it is valid only where an array is expected (index every dimension to read a word)",
+                shape_text(&shape)
+            ),
+        );
+    }
+
+    /// HDL-E05 for a sub-array written where only a word or a vector can be.
+    fn sub_array_target(&mut self, e: &Expr, l: &Loc) {
+        let n = e.root().unwrap_or("");
+        let shape = self.arr_shape(e).unwrap_or_default();
+        self.err(
+            "HDL-E05",
+            l,
+            format!(
+                "a partly indexed '{n}' is a sub-array {}: assign it whole (an array or an assignment pattern) or index every dimension",
+                shape_text(&shape)
+            ),
+        );
+    }
+
+    /// The words an access `full[i][j]...` (an index per dimension) may
+    /// write, each under the conjunction of `index == k` of its variable
+    /// indices (one guard per dimension). None, after HDL-W06, when a
+    /// constant index is out of range.
+    fn arr_word_alts(
+        &mut self,
+        full: &str,
+        idx: &[&Expr],
+        env: &mut Option<(&mut Env, Mode)>,
+        l: &Loc,
+    ) -> Option<Vec<(String, Option<B>)>> {
+        let iv = self.index_values(idx, env);
+        let dims = self.arr_dims(full);
+        let mut name = full.to_string();
+        for (&(a, b), v) in dims.iter().zip(&iv) {
+            match v {
+                IdxVal::Const(k) => {
+                    name.push_str(&format!("[{k}]"));
+                    if *k < a.min(b) as i128 || *k > a.max(b) as i128 {
+                        self.warn(
+                            "HDL-W06",
+                            l,
+                            format!("write to '{name}' is out of range"),
+                            vec![name.clone()],
+                        );
+                        return None;
+                    }
+                }
+                IdxVal::Bits(_) => name.push_str("[*]"),
+            }
+        }
+        // the compare of each variable index with every index of its dimension
+        let mut hits: Vec<Vec<B>> = Vec::with_capacity(dims.len());
+        for (&(a, b), v) in dims.iter().zip(&iv) {
+            let mut h = Vec::new();
+            if let IdxVal::Bits(ib) = v {
+                let iw = ib.len();
+                for k in a.min(b)..=a.max(b) {
+                    let kv: Vec<B> = (0..iw)
+                        .map(|j| if (k >> j) & 1 == 1 { B::C1 } else { B::C0 })
+                        .collect();
+                    h.push(self.eq(ib, &kv, l));
+                }
+            }
+            hits.push(h);
+        }
+        let mut out = Vec::new();
+        let mut stack: Vec<(String, usize, Option<B>)> = vec![(full.to_string(), 0, None)];
+        // depth-first, lowest index first
+        while let Some((name, level, cond)) = stack.pop() {
+            if level == dims.len() {
+                out.push((name, cond));
+                continue;
+            }
+            match &iv[level] {
+                IdxVal::Const(k) => stack.push((format!("{name}[{k}]"), level + 1, cond)),
+                IdxVal::Bits(_) => {
+                    let (a, b) = dims[level];
+                    let mut next = Vec::new();
+                    for (j, k) in (a.min(b)..=a.max(b)).enumerate() {
+                        let h = hits[level][j];
+                        let c = match cond {
+                            None => h,
+                            Some(c) => self.and(c, h, l),
+                        };
+                        next.push((format!("{name}[{k}]"), level + 1, Some(c)));
+                    }
+                    stack.extend(next.into_iter().rev());
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Targets of a word write `full[i][j]...` (an index per dimension).
+    fn arr_targets(
+        &mut self,
+        full: &str,
+        idx: &[&Expr],
+        env: &mut Option<(&mut Env, Mode)>,
+        l: &Loc,
+    ) -> Option<Targets> {
+        let width = self.vars[full].width;
+        let Some(words) = self.arr_word_alts(full, idx, env, l) else {
+            return Some(vec![vec![]; width]);
+        };
+        let mut alts = vec![Vec::new(); width];
+        for (w, c) in words {
+            for (p, alt) in alts.iter_mut().enumerate() {
+                alt.push((w.clone(), p, c));
+            }
+        }
+        Some(alts)
+    }
+
+    /// A select `w[b]`, `w[h:l]`, `w[b +: n]` of a memory word `w` whose
+    /// address is not constant: the select on every word the address may
+    /// name, each under its address guard. None when `e` is not such a
+    /// select.
+    fn word_select_targets(
+        &mut self,
+        e: &Expr,
+        env: &mut Option<(&mut Env, Mode)>,
+        l: &Loc,
+    ) -> Option<Option<Targets>> {
+        let b = match e {
+            Expr::Index(b, _, _) | Expr::Range(b, _, _, _) | Expr::Part(b, _, _, _, _) => b,
+            _ => return None,
+        };
+        let (full, idx) = self.arr_peel(b)?;
+        let dims = self.arr_dims(&full);
+        if idx.len() != dims.len() || idx.iter().all(|i| self.const_eval(i).is_some()) {
+            return None;
+        }
+        let (n, nl_, _) = index_chain(b)?;
+        let words = self.arr_word_alts(&full, &idx, env, l);
+        // the same select on the first word of the array
+        let mut first = Expr::Id(n.to_string(), nl_);
+        let mut fname = full.clone();
+        for &(a, _) in &dims {
+            first = Expr::Index(Box::new(first), Box::new(num(a, &nl_)), nl_);
+            fname.push_str(&format!("[{a}]"));
+        }
+        let rep = match e {
+            Expr::Index(_, i, el) => Expr::Index(Box::new(first), i.clone(), *el),
+            Expr::Range(_, h, lo, el) => Expr::Range(Box::new(first), h.clone(), lo.clone(), *el),
+            Expr::Part(_, x, w, up, el) => {
+                Expr::Part(Box::new(first), x.clone(), w.clone(), *up, *el)
+            }
+            _ => return None,
+        };
+        let Some(tg) = self.targets(&rep, env) else {
+            return Some(None);
+        };
+        let Some(words) = words else {
+            return Some(Some(vec![vec![]; tg.len()]));
+        };
+        let mut out: Targets = Vec::with_capacity(tg.len());
+        for alts in tg {
+            let mut v = Vec::new();
+            for (var, pos, c2) in alts {
+                if var != fname {
+                    continue;
+                }
+                for (w, c1) in &words {
+                    let c = match (*c1, c2) {
+                        (Some(x), Some(y)) => Some(self.and(x, y, l)),
+                        (x, y) => x.or(y),
+                    };
+                    v.push((w.clone(), pos, c));
+                }
+            }
+            out.push(v);
+        }
+        Some(Some(out))
     }
 
     fn resolve_carray(&self, n: &str) -> Option<&CArray> {
@@ -1266,13 +1828,26 @@ impl<'c, 'a> ML<'c, 'a> {
             .find_map(|s| self.carrays.get(&format!("{s}{n}")))
     }
 
-    /// Element `T[i]` of a constant parameter array: bits (LSB-first),
-    /// a mux over the elements when `i` is not constant.
+    /// Element `T[i][j]...` of a constant parameter array (an index per
+    /// dimension): bits (LSB-first), a mux over the elements of each
+    /// dimension whose index is not constant.
     fn carray_read(
         &mut self,
         a: &CArray,
-        i: &Expr,
+        idx: &[&Expr],
         env: &mut Option<(&mut Env, Mode)>,
+        l: &Loc,
+    ) -> Vec<B> {
+        let iv = self.index_values(idx, env);
+        self.carray_rec(a, &iv, 0, 0, l)
+    }
+
+    fn carray_rec(
+        &mut self,
+        a: &CArray,
+        iv: &[IdxVal],
+        level: usize,
+        base: usize,
         l: &Loc,
     ) -> Vec<B> {
         let bits = |v: i128| -> Vec<B> {
@@ -1286,27 +1861,42 @@ impl<'c, 'a> ML<'c, 'a> {
                 })
                 .collect()
         };
-        if let Some(k) = self.const_eval(i) {
-            return bits(a.get(k).unwrap_or(0));
-        }
-        let iw = self.self_width(i).max(1);
-        let iv = self.ex(i, iw, env);
-        let mut out = vec![B::C0; a.width.max(1)];
-        for (k, v) in a.vals.iter().enumerate() {
-            let idx = a.lo + k as i64;
-            if idx < 0 || (iw < 63 && idx >= 1i64 << iw) {
-                continue;
+        let Some(&(x, y)) = a.dims.get(level) else {
+            return bits(a.vals.get(base).copied().unwrap_or(0));
+        };
+        let lo = x.min(y);
+        let n = (x - y).unsigned_abs() as usize + 1;
+        let inner = dims_count(&a.dims[level + 1..]) as usize;
+        match iv.get(level) {
+            Some(IdxVal::Const(k)) => {
+                let k = *k;
+                if k < lo as i128 || k >= lo as i128 + n as i128 {
+                    return bits(0);
+                }
+                let off = base + (k - lo as i128) as usize * inner;
+                self.carray_rec(a, iv, level + 1, off, l)
             }
-            let kv: Vec<B> = (0..iw)
-                .map(|j| if (idx >> j) & 1 == 1 { B::C1 } else { B::C0 })
-                .collect();
-            let hit = self.eq(&iv, &kv, l);
-            let wv = bits(*v);
-            out = (0..out.len())
-                .map(|b| self.mux(hit, out[b], wv[b], l))
-                .collect();
+            Some(IdxVal::Bits(ib)) => {
+                let iw = ib.len();
+                let mut out = vec![B::C0; a.width.max(1)];
+                for k in 0..n {
+                    let idx = lo + k as i64;
+                    if idx < 0 || (iw < 63 && idx >= 1i64 << iw) {
+                        continue;
+                    }
+                    let kv: Vec<B> = (0..iw)
+                        .map(|j| if (idx >> j) & 1 == 1 { B::C1 } else { B::C0 })
+                        .collect();
+                    let hit = self.eq(ib, &kv, l);
+                    let wv = self.carray_rec(a, iv, level + 1, base + k * inner, l);
+                    out = (0..out.len())
+                        .map(|b| self.mux(hit, out[b], wv[b], l))
+                        .collect();
+                }
+                out
+            }
+            None => bits(0),
         }
-        out
     }
 
     /// Width of a function result, and its struct or packed-array type.
@@ -1641,21 +2231,32 @@ impl<'c, 'a> ML<'c, 'a> {
                 None => order.push(pn.clone()),
             }
         }
-        self.out.port_order = order.clone();
+        // an array port is one netlist port per word
+        let mut nl_order = Vec::with_capacity(order.len());
         for pn in &order {
             match self.vars.get(pn) {
                 Some(v) if v.dir.is_some() => {
-                    let r = v.range.map(|(a, b)| nl::Range { msb: a, lsb: b });
-                    self.out.ports.push(nl::PortDecl {
-                        name: pn.clone().into(),
-                        dir: v.dir,
-                        range: r,
-                        loc: v.loc,
-                    });
+                    let words = if v.array.is_some() {
+                        self.arr_leaves(pn)
+                    } else {
+                        vec![pn.clone()]
+                    };
+                    let v = v.clone();
+                    for w in words {
+                        let r = v.range.map(|(a, b)| nl::Range { msb: a, lsb: b });
+                        self.out.ports.push(nl::PortDecl {
+                            name: w.clone().into(),
+                            dir: v.dir,
+                            range: r,
+                            loc: v.loc,
+                        });
+                        nl_order.push(w);
+                    }
                     ports.push(PortInfo {
                         name: pn.clone(),
                         dir: v.dir.unwrap(),
                         width: v.width,
+                        dims: self.arr_dims(pn),
                     });
                 }
                 _ => {
@@ -1668,9 +2269,11 @@ impl<'c, 'a> ML<'c, 'a> {
                             m.name
                         ),
                     );
+                    nl_order.push(pn.clone());
                 }
             }
         }
+        self.out.port_order = nl_order;
         // net declarations for every non-port variable that was used
         let mut names: Vec<&String> = self.vars.keys().collect();
         names.sort();
@@ -1735,7 +2338,7 @@ impl<'c, 'a> ML<'c, 'a> {
                     self.iface_instance(i, ifc, decl_pass);
                 }
                 Item::Var(v) if decl_pass => self.declare(v),
-                Item::Param(p) if decl_pass && p.array.is_some() => {
+                Item::Param(p) if decl_pass && !p.array.is_empty() => {
                     if p.local || self.scopes.len() > 1 {
                         let k = self.scoped(&p.name);
                         self.param_array(p, k);
@@ -1971,10 +2574,14 @@ impl<'c, 'a> ML<'c, 'a> {
             }
             return;
         }
-        let array = self.eval_range(&d.array, &d.loc);
-        if let Some((lo, hi)) = array {
-            let (a, b) = (lo.min(hi), lo.max(hi));
-            if b - a > 1 << 20 {
+        let mut dims = Vec::with_capacity(d.array.len());
+        for r in &d.array {
+            dims.push(self.eval_range(&Some(r.clone()), &d.loc).unwrap_or((0, 0)));
+        }
+        let array = dims.first().copied();
+        if !dims.is_empty() {
+            // the word cap applies to the product of all dimensions
+            if dims_count(&dims) > 1 << 20 {
                 self.err(
                     "HDL-E05",
                     &d.loc,
@@ -1982,21 +2589,18 @@ impl<'c, 'a> ML<'c, 'a> {
                 );
                 return;
             }
-            for w in a..=b {
-                self.vars.insert(
-                    format!("{full}[{w}]"),
-                    Var {
-                        range,
-                        width,
-                        dir: None,
-                        signed,
-                        array: None,
-                        bits: None,
-                        loc: d.loc,
-                        temp: false,
-                    },
-                );
-            }
+            // the words of an array port are its netlist ports
+            let proto = Var {
+                range,
+                width,
+                dir: d.dir,
+                signed,
+                array: None,
+                bits: None,
+                loc: d.loc,
+                temp: false,
+            };
+            self.make_words(&full, &dims, &proto);
         }
         self.vars.insert(
             full,
@@ -2535,11 +3139,28 @@ impl<'c, 'a> ML<'c, 'a> {
                 }
                 self.self_width(a) as i128
             }
-            Expr::Index(b, i, _) if matches!(&**b, Expr::Id(n, _) if self.resolve_carray(n).is_some()) =>
+            Expr::Index(..) if self.carray_peel(e).is_some() => {
+                let (n, idx) = self.carray_peel(e)?;
+                let mut ks = Vec::with_capacity(idx.len());
+                for i in idx {
+                    ks.push(self.const_eval_in(i, ee)?);
+                }
+                self.resolve_carray(n)?.get(&ks)?
+            }
+            Expr::Index(..)
+                if ee.is_some()
+                    && self.arr_peel(e).is_some_and(|(f, idx)| {
+                        idx.len() >= 2 && idx.len() == self.arr_dims(&f).len()
+                    }) =>
             {
-                let Expr::Id(n, _) = &**b else { return None };
-                let a = self.resolve_carray(n)?.clone();
-                a.get(self.const_eval_in(i, ee)?)?
+                // a word of a multi-dimensional memory, by its declared indices
+                let (full, idx) = self.arr_peel(e)?;
+                let mut word = full;
+                for i in idx {
+                    let k = self.const_eval_in(i, ee)?;
+                    word.push_str(&format!("[{k}]"));
+                }
+                return self.live_value(&word, ee.as_mut()?);
             }
             Expr::Concat(v, _) => {
                 let mut acc: i128 = 0;
@@ -2605,16 +3226,14 @@ impl<'c, 'a> ML<'c, 'a> {
                 }
                 self.resolve_const(n).map(|c| c.1).unwrap_or(1)
             }
-            Expr::Index(b, _, _) => {
-                // memory word or single bit
-                if let Expr::Id(n, _) = &**b
-                    && let Some(f) = self.resolve(n)
-                    && self.vars[&f].array.is_some()
-                {
+            Expr::Index(..) => {
+                // memory word (or sub-array), parameter array element, or single bit
+                if let Some((f, _)) = self.arr_peel(e) {
                     return self.vars[&f].width;
                 }
-                if let Expr::Id(n, _) = &**b
+                if let Some((n, _, idx)) = index_chain(e)
                     && let Some(a) = self.resolve_carray(n)
+                    && idx.len() <= a.dims.len()
                 {
                     return a.width;
                 }
@@ -2806,7 +3425,7 @@ impl<'c, 'a> ML<'c, 'a> {
                 self.extend(v, w, false)
             }
             Expr::Index(b, i, _) => {
-                let v = self.index_read(b, i, env, &l);
+                let v = self.index_read(e, b, i, env, &l);
                 let mut v = v;
                 v.truncate(w);
                 self.extend(v, w, false)
@@ -3297,17 +3916,69 @@ impl<'c, 'a> ML<'c, 'a> {
                 break;
             }
         }
+        // an unpacked array argument takes an array of the same shape
+        let mut fdims: Vec<Vec<(i64, i64)>> = Vec::with_capacity(func.args.len());
+        for fa in &func.args {
+            let mut d = Vec::with_capacity(fa.array.len());
+            for r in &fa.array {
+                d.push(self.eval_range(&Some(r.clone()), &fa.loc).unwrap_or((0, 0)));
+            }
+            fdims.push(d);
+        }
+        for (k, fa) in func.args.iter().enumerate() {
+            if fdims[k].is_empty() {
+                continue;
+            }
+            let Some(a) = args.get(k) else {
+                self.err(
+                    "HDL-E02",
+                    l,
+                    format!(
+                        "default value of unpacked array argument '{}' of {what} '{f}'",
+                        fa.name
+                    ),
+                );
+                bad = true;
+                continue;
+            };
+            if self.arr_shape(a).is_none_or(|s| !same_shape(&s, &fdims[k])) {
+                self.cx.diags.push(
+                    Diag::error(
+                        "HDL-E05",
+                        *a.loc(),
+                        format!(
+                            "argument {} ('{}') of {what} '{f}' is an unpacked array {}: its actual must be an array of the same shape",
+                            k + 1,
+                            fa.name,
+                            shape_text(&fdims[k])
+                        ),
+                    )
+                    .with_objects(vec![f.to_string(), fa.name.clone()]),
+                );
+                bad = true;
+            }
+        }
         if bad {
             return vec![B::C0; w];
         }
-        // evaluate arguments in the caller context (defaults for missing ones)
+        // evaluate arguments in the caller context (defaults for missing
+        // ones); an array argument word by word
         let mut argv = Vec::new();
         for (k, fa) in func.args.iter().enumerate() {
             let shape = self.decl_shape(fa);
             let dir = fa.dir.unwrap_or(Dir::Input);
-            let bits = match (dir, args.get(k).or(fa.init.as_ref())) {
+            let actual = args.get(k).or(fa.init.as_ref());
+            let bits: Option<Vec<Vec<B>>> = match (dir, actual) {
                 (Dir::Output, _) | (_, None) => None,
-                (_, Some(a)) => Some(self.ex(a, shape.1, env)),
+                (_, Some(a)) if !fdims[k].is_empty() => {
+                    let ad = self.arr_shape(a).unwrap_or_default();
+                    let mut ws = Vec::new();
+                    for x in elem_exprs(a, &ad) {
+                        ws.push(self.ex(&x, shape.1, env));
+                    }
+                    Some(ws)
+                }
+                (_, Some(a)) => Some(vec![self.ex(a, shape.1, env)]),
             };
             argv.push((fa, shape, bits));
         }
@@ -3315,21 +3986,30 @@ impl<'c, 'a> ML<'c, 'a> {
         self.func_depth += 1;
         let pfx = format!("{}{}$f{}.", self.scopes.last().unwrap(), f, self.func_depth);
         self.scopes.push(pfx.clone());
-        let temp = |s: &mut Self, k: String, shape: Shape, loc: Loc| {
+        let temp = |s: &mut Self, k: String, shape: Shape, dims: &[(i64, i64)], loc: Loc| {
             let (r, tw, sg, agg) = shape;
-            s.vars.insert(
-                k.clone(),
-                Var {
-                    range: r,
-                    width: tw,
-                    dir: None,
-                    signed: sg,
-                    array: None,
-                    bits: None,
-                    loc,
-                    temp: true,
-                },
-            );
+            let v = Var {
+                range: r,
+                width: tw,
+                dir: None,
+                signed: sg,
+                array: None,
+                bits: None,
+                loc,
+                temp: true,
+            };
+            if !dims.is_empty() && dims_count(dims) <= 1 << 20 {
+                s.make_words(&k, dims, &v);
+                s.vars.insert(
+                    k.clone(),
+                    Var {
+                        array: dims.first().copied(),
+                        ..v
+                    },
+                );
+            } else {
+                s.vars.insert(k.clone(), v);
+            }
             if let Some(t) = agg {
                 s.vtypes.insert(k, t);
             }
@@ -3340,18 +4020,27 @@ impl<'c, 'a> ML<'c, 'a> {
             self.func_width(func)
         };
         let rk = format!("{pfx}{f}");
-        temp(self, rk.clone(), rshape, func.loc);
+        temp(self, rk.clone(), rshape, &[], func.loc);
         let mut init: Vec<(String, Vec<B>)> = Vec::new();
-        for (fa, shape, bits) in &argv {
-            let k = format!("{pfx}{}", fa.name);
-            temp(self, k.clone(), shape.clone(), fa.loc);
+        for (k, (fa, shape, bits)) in argv.iter().enumerate() {
+            let key = format!("{pfx}{}", fa.name);
+            temp(self, key.clone(), shape.clone(), &fdims[k], fa.loc);
             if let Some(b) = bits {
-                init.push((k, b.clone()));
+                let names = if fdims[k].is_empty() {
+                    vec![key]
+                } else {
+                    self.arr_leaves(&key)
+                };
+                init.extend(names.into_iter().zip(b.iter().cloned()));
             }
         }
         for lv in &func.locals {
             let shape = self.decl_shape(lv);
-            temp(self, format!("{pfx}{}", lv.name), shape, lv.loc);
+            let mut d = Vec::with_capacity(lv.array.len());
+            for r in &lv.array {
+                d.push(self.eval_range(&Some(r.clone()), &lv.loc).unwrap_or((0, 0)));
+            }
+            temp(self, format!("{pfx}{}", lv.name), shape, &d, lv.loc);
         }
         let saved_owner = self.owner.clone();
         let saved_loops = std::mem::take(&mut self.loops);
@@ -3374,11 +4063,21 @@ impl<'c, 'a> ML<'c, 'a> {
         self.ret_stack.pop();
         self.loops = saved_loops;
         let res = self.materialize(&rk, benv);
-        let mut outs = Vec::new();
+        let mut outs: Vec<(Expr, Vec<B>, bool)> = Vec::new();
         for (k, (a, fa)) in args.iter().zip(&func.args).enumerate() {
-            if fa.dir.unwrap_or(Dir::Input) != Dir::Input {
-                let v = self.materialize(&format!("{pfx}{}", fa.name), benv);
-                outs.push((a, v, argv[k].1.2));
+            if fa.dir.unwrap_or(Dir::Input) == Dir::Input {
+                continue;
+            }
+            let key = format!("{pfx}{}", fa.name);
+            if fdims[k].is_empty() {
+                let v = self.materialize(&key, benv);
+                outs.push((a.clone(), v, argv[k].1.2));
+                continue;
+            }
+            let ad = self.arr_shape(a).unwrap_or_default();
+            for (wn, x) in self.arr_leaves(&key).into_iter().zip(elem_exprs(a, &ad)) {
+                let v = self.materialize(&wn, benv);
+                outs.push((x, v, argv[k].1.2));
             }
         }
         // drop function temporaries
@@ -3392,7 +4091,7 @@ impl<'c, 'a> ML<'c, 'a> {
         // outputs back to their actuals, left to right
         if let Some((ce, m)) = env {
             for (a, v, signed) in outs {
-                self.assign_bits(true, a, v, signed, ce, *m, l);
+                self.assign_bits(true, &a, v, signed, ce, *m, l);
             }
         }
         let mut res = res;
@@ -3562,26 +4261,22 @@ impl<'c, 'a> ML<'c, 'a> {
                 self.err("HDL-E05", l, format!("'{n}' is not declared"));
                 None
             }
-            Expr::Index(inner, i, _) => {
-                if let Expr::Id(n, _) = &**inner
+            Expr::Index(..) => {
+                if let Some((n, idx)) = self.carray_peel(b)
                     && let Some(a) = self.resolve_carray(n).cloned()
                 {
-                    return Some((String::new(), self.carray_read(&a, i, env, l)));
+                    return Some((String::new(), self.carray_read(&a, &idx, env, l)));
                 }
-                if let Expr::Id(n, _) = &**inner
-                    && let Some(full) = self.resolve(n)
-                    && self.vars[&full].array.is_some()
-                {
-                    if let Some(k) = self.const_eval(i) {
-                        let word = format!("{full}[{k}]");
-                        if self.vars.contains_key(&word) {
-                            let v = self.read_var(&word, env);
-                            return Some((word, v));
-                        }
-                        return Some((String::new(), vec![B::C0; self.vars[&full].width]));
+                if self.carray_partial(b) {
+                    self.sub_array_value(b, l);
+                    return None;
+                }
+                if let Some((full, idx)) = self.arr_peel(b) {
+                    if idx.len() < self.arr_dims(&full).len() {
+                        self.sub_array_value(b, l);
+                        return None;
                     }
-                    let v = self.mem_read(&full, i, env, l);
-                    return Some((format!("{full}[{}]", self.vars[&full].array.unwrap().0), v));
+                    return Some(self.arr_word_read(&full, &idx, env, l));
                 }
                 self.err("HDL-E02", l, "nested select of a non-memory");
                 None
@@ -3593,59 +4288,31 @@ impl<'c, 'a> ML<'c, 'a> {
         }
     }
 
-    fn mem_read(
-        &mut self,
-        full: &str,
-        idx: &Expr,
-        env: &mut Option<(&mut Env, Mode)>,
-        l: &Loc,
-    ) -> Vec<B> {
-        let (lo, hi) = self.vars[full].array.unwrap();
-        let (a, z) = (lo.min(hi), lo.max(hi));
-        let iw = self.self_width(idx).max(1);
-        let iv = self.ex(idx, iw, env);
-        let width = self.vars[full].width;
-        let mut out = vec![B::C0; width];
-        for k in a..=z {
-            let kv: Vec<B> = (0..iw)
-                .map(|i| if (k >> i) & 1 == 1 { B::C1 } else { B::C0 })
-                .collect();
-            let hit = self.eq(&iv, &kv, l);
-            let word = format!("{full}[{k}]");
-            let wv = self.read_var(&word, env);
-            out = (0..width)
-                .map(|i| self.mux(hit, out[i], wv[i], l))
-                .collect();
-        }
-        out
-    }
-
     fn index_read(
         &mut self,
+        e: &Expr,
         b: &Expr,
         i: &Expr,
         env: &mut Option<(&mut Env, Mode)>,
         l: &Loc,
     ) -> Vec<B> {
         // element of a constant parameter array?
-        if let Expr::Id(n, _) = b
+        if let Some((n, idx)) = self.carray_peel(e)
             && let Some(a) = self.resolve_carray(n).cloned()
         {
-            return self.carray_read(&a, i, env, l);
+            return self.carray_read(&a, &idx, env, l);
+        }
+        if self.carray_partial(e) {
+            self.sub_array_value(e, l);
+            return vec![B::C0];
         }
         // memory word?
-        if let Expr::Id(n, _) = b
-            && let Some(full) = self.resolve(n)
-            && self.vars[&full].array.is_some()
-        {
-            if let Some(k) = self.const_eval(i) {
-                let word = format!("{full}[{k}]");
-                if self.vars.contains_key(&word) {
-                    return self.read_var(&word, env);
-                }
+        if let Some((full, idx)) = self.arr_peel(e) {
+            if idx.len() < self.arr_dims(&full).len() {
+                self.sub_array_value(e, l);
                 return vec![B::C0; self.vars[&full].width];
             }
-            return self.mem_read(&full, i, env, l);
+            return self.arr_word_read(&full, &idx, env, l).1;
         }
         let Some((full, bits)) = self.base_bits(b, env, l) else {
             return vec![B::C0];
@@ -3733,39 +4400,17 @@ impl<'c, 'a> ML<'c, 'a> {
                 Some(out)
             }
             Expr::Index(b, i, _) => {
-                // memory word write?
-                if let Expr::Id(n, _) = &**b
-                    && let Some(full) = self.resolve(n)
-                    && self.vars[&full].array.is_some()
-                {
-                    let width = self.vars[&full].width;
-                    if let Some(k) = self.const_eval(i) {
-                        let word = format!("{full}[{k}]");
-                        if !self.vars.contains_key(&word) {
-                            self.warn(
-                                "HDL-W06",
-                                &l,
-                                format!("write to '{word}' is out of range"),
-                                vec![word.clone()],
-                            );
-                            return Some(vec![vec![]; width]);
-                        }
-                        return Some((0..width).map(|p| vec![(word.clone(), p, None)]).collect());
+                // memory word write? (one guard per dimension)
+                if let Some((full, idx)) = self.arr_peel(e) {
+                    if idx.len() < self.arr_dims(&full).len() {
+                        self.sub_array_target(e, &l);
+                        return None;
                     }
-                    let (lo, hi) = self.vars[&full].array.unwrap();
-                    let iw = self.self_width(i).max(1);
-                    let iv = self.ex(i, iw, env);
-                    let mut alts = vec![Vec::new(); width];
-                    for k in lo.min(hi)..=lo.max(hi) {
-                        let kv: Vec<B> = (0..iw)
-                            .map(|j| if (k >> j) & 1 == 1 { B::C1 } else { B::C0 })
-                            .collect();
-                        let hit = self.eq(&iv, &kv, &l);
-                        for (p, alt) in alts.iter_mut().enumerate() {
-                            alt.push((format!("{full}[{k}]"), p, Some(hit)));
-                        }
-                    }
-                    return Some(alts);
+                    return self.arr_targets(&full, &idx, env, &l);
+                }
+                // a bit of a word whose address is not constant
+                if let Some(t) = self.word_select_targets(e, env, &l) {
+                    return t;
                 }
                 // word-then-bit: mem[k][j]
                 let (full, _) = self.lv_base(b, &l)?;
@@ -3805,6 +4450,9 @@ impl<'c, 'a> ML<'c, 'a> {
                     self.err("HDL-E05", &l, "part-select bounds must be constant");
                     return None;
                 };
+                if let Some(t) = self.word_select_targets(e, env, &l) {
+                    return t;
+                }
                 self.range_targets(b, hi as i64, lo as i64, &l)
             }
             Expr::Part(b, base, width, up, _) => {
@@ -3812,6 +4460,9 @@ impl<'c, 'a> ML<'c, 'a> {
                     self.err("HDL-E05", &l, "indexed part-select width must be constant");
                     return None;
                 };
+                if let Some(t) = self.word_select_targets(e, env, &l) {
+                    return t;
+                }
                 let Some(bv) = self.const_eval(base) else {
                     return self.part_decoder(b, base, pw.max(1) as usize, *up, env, &l);
                 };
@@ -3881,14 +4532,22 @@ impl<'c, 'a> ML<'c, 'a> {
                     None
                 }
             },
-            Expr::Index(inner, i, _) => {
-                if let Expr::Id(n, _) = &**inner
-                    && let Some(full) = self.resolve(n)
-                    && self.vars[&full].array.is_some()
-                    && let Some(k) = self.const_eval(i)
+            Expr::Index(..) => {
+                if let Some((full, idx)) = self.arr_peel(b)
+                    && idx.len() == self.arr_dims(&full).len()
                 {
-                    let word = format!("{full}[{k}]");
-                    if self.vars.contains_key(&word) {
+                    let mut word = full;
+                    let mut all = true;
+                    for i in idx {
+                        match self.const_eval(i) {
+                            Some(k) => word.push_str(&format!("[{k}]")),
+                            None => {
+                                all = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all && self.vars.contains_key(&word) {
                         return Some((word, ()));
                     }
                 }
@@ -4094,10 +4753,14 @@ impl<'c, 'a> ML<'c, 'a> {
                 if !self.vars.contains_key(&full) {
                     self.declare(d);
                 }
-                if self.func_depth > 0
-                    && let Some(v) = self.vars.get_mut(&full)
-                {
-                    v.temp = true;
+                if self.func_depth > 0 {
+                    let mut all = vec![full.clone()];
+                    self.arr_names(&full, &mut all);
+                    for n in all {
+                        if let Some(v) = self.vars.get_mut(&n) {
+                            v.temp = true;
+                        }
+                    }
                 }
                 if let Some(init) = &d.init {
                     let a =
@@ -4913,6 +5576,14 @@ impl<'c, 'a> ML<'c, 'a> {
                     }
                 },
             };
+            let pinfo = ports_of_child
+                .as_ref()
+                .and_then(|ps| ps.iter().find(|p| p.name == pin).cloned());
+            // an array port: connected word by word
+            if let Some(pi) = pinfo.as_ref().filter(|p| !p.dims.is_empty()) {
+                self.array_conn(&inst.name, pi, e.as_ref(), *cl, count, &mut conns);
+                continue;
+            }
             let Some(e) = e else {
                 conns.push(nl::Conn {
                     pin: pin.into(),
@@ -4921,9 +5592,6 @@ impl<'c, 'a> ML<'c, 'a> {
                 });
                 continue;
             };
-            let pinfo = ports_of_child
-                .as_ref()
-                .and_then(|ps| ps.iter().find(|p| p.name == pin).cloned());
             if ports_of_child.is_some() && pinfo.is_none() {
                 self.err(
                     "NET-E04",
@@ -4992,6 +5660,99 @@ impl<'c, 'a> ML<'c, 'a> {
             conns,
             loc: l,
         });
+    }
+
+    /// Connect array port `pi` of instance `iname` to `e`: one connection
+    /// per word (`d[i][j]`), the actual an array of the same shape (HDL-E05
+    /// otherwise), its words taken from the left bound of each dimension.
+    fn array_conn(
+        &mut self,
+        iname: &str,
+        pi: &PortInfo,
+        e: Option<&Expr>,
+        cl: Loc,
+        count: usize,
+        conns: &mut Vec<nl::Conn>,
+    ) {
+        let words = elem_names(&pi.name, &pi.dims);
+        let Some(e) = e else {
+            for w in words {
+                conns.push(nl::Conn {
+                    pin: w.into(),
+                    expr: None,
+                    loc: cl,
+                });
+            }
+            return;
+        };
+        if count > 1 {
+            self.err(
+                "HDL-E02",
+                &cl,
+                format!(
+                    "unpacked array port '{}' on instance array '{iname}'",
+                    pi.name
+                ),
+            );
+            return;
+        }
+        let shape = self.arr_shape(e);
+        let Some(shape) = shape.filter(|s| same_shape(s, &pi.dims)) else {
+            self.cx.diags.push(
+                Diag::error(
+                    "HDL-E05",
+                    cl,
+                    format!(
+                        "port '{}' of '{iname}' is an unpacked array {}: its connection must be an array of the same shape",
+                        pi.name,
+                        shape_text(&pi.dims)
+                    ),
+                )
+                .with_objects(vec![iname.to_string(), pi.name.clone()]),
+            );
+            return;
+        };
+        let is_out = pi.dir != Dir::Input;
+        if is_out && !self.is_lvalue_like(e) {
+            self.err(
+                "HDL-E05",
+                &cl,
+                format!(
+                    "output port '{}' of '{iname}' is connected to an expression",
+                    pi.name
+                ),
+            );
+            return;
+        }
+        for (w, x) in words.into_iter().zip(elem_exprs(e, &shape)) {
+            let mut none: Option<(&mut Env, Mode)> = None;
+            let bits = if is_out {
+                let Some(tg) = self.targets(&x, &mut none) else {
+                    continue;
+                };
+                let mut v: Vec<B> = tg
+                    .into_iter()
+                    .map(|alts| {
+                        alts.first()
+                            .map(|(var, p, _)| self.var_bits(var)[*p])
+                            .unwrap_or(B::C0)
+                    })
+                    .collect();
+                while v.len() < pi.width {
+                    let n = self.fresh_net();
+                    v.push(n);
+                }
+                v.truncate(pi.width);
+                v
+            } else {
+                self.ex(&x, pi.width, &mut none)
+            };
+            conns.push(nl::Conn {
+                pin: w.into(),
+                expr: Some(self.bits_expr(&bits)),
+                loc: cl,
+            });
+        }
     }
 
     fn is_lvalue_like(&self, e: &Expr) -> bool {
