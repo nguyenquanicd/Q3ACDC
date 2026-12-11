@@ -58,7 +58,7 @@ jobs:
 
       - name: package
         shell: bash
-        run: packaging/package.sh ${{ matrix.args }}
+        run: bash packaging/package.sh ${{ matrix.args }}
 
       - name: verify signatures
         if: runner.os == 'Windows' && env.HAS_WIN_CERT == 'true'
