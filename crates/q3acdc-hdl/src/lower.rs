@@ -46,6 +46,8 @@ pub struct PortInfo {
 pub type Attr = (String, String, String, String);
 /// Lvalue targets, LSB-first: each bit lists alternatives (var, position, condition).
 type Targets = Vec<Vec<(String, usize, Option<B>)>>;
+/// Range, width, signedness and (struct or packed array) type of a declaration.
+type Shape = (Option<(i64, i64)>, usize, bool, Option<TypeInfo>);
 
 pub type ExternPorts<'a> = dyn Fn(&str) -> Option<Vec<String>> + 'a;
 
@@ -125,12 +127,16 @@ enum Mode {
     Comb,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Env {
     vals: BTreeMap<String, Vec<BV>>,
     blocking: HashSet<String>,
     /// A `return` was executed (on the paths where this is 1).
     done: B,
+    /// A `break` left the innermost loop (on the paths where this is 1).
+    brk: B,
+    /// A `continue` skips the rest of the current loop pass.
+    cont: B,
 }
 
 impl Default for Env {
@@ -139,8 +145,57 @@ impl Default for Env {
             vals: BTreeMap::new(),
             blocking: HashSet::new(),
             done: B::C0,
+            brk: B::C0,
+            cont: B::C0,
         }
     }
+}
+
+/// One element of an assignment pattern's target: its index (arrays) or
+/// member name (structs) and its type.
+#[derive(Clone, Debug)]
+struct Slot {
+    idx: Option<i64>,
+    name: Option<String>,
+    ty: TypeInfo,
+}
+
+/// The loop being unrolled: the `break`/`return` flags it produced. On a
+/// path that is still in the loop each of them is 0 (they only rise).
+#[derive(Default)]
+struct LoopFacts {
+    left: HashSet<B>,
+    /// `return` flags: they also leave every enclosing loop.
+    dones: HashSet<B>,
+}
+
+/// Evaluation of a loop condition over the values of a procedural block,
+/// on the paths that are still in the loop.
+struct LiveEnv<'e> {
+    env: &'e Env,
+    mode: Mode,
+    memo: HashMap<u32, Option<bool>>,
+}
+
+/// Indices from the left bound `a` to the right bound `b`.
+fn bound_order(a: i64, b: i64) -> Box<dyn Iterator<Item = i64>> {
+    if a >= b {
+        Box::new((b..=a).rev())
+    } else {
+        Box::new(a..=b)
+    }
+}
+
+/// Same packed type (for a pattern type key): same shape and width;
+/// signedness is not compared (a parameter array keeps no signedness).
+fn same_type(a: &TypeInfo, b: &TypeInfo) -> bool {
+    a.width == b.width
+        && a.fields.len() == b.fields.len()
+        && a.fields
+            .iter()
+            .zip(&b.fields)
+            .all(|(x, y)| x.0 == y.0 && same_type(&x.2, &y.2))
+        && a.elem.is_some() == b.elem.is_some()
 }
 
 pub fn lower_design(
@@ -202,6 +257,22 @@ pub fn lower_design(
             if cx.called.contains(&(func.name.clone(), func.loc)) {
                 continue;
             }
+            if func.is_task && func.timing {
+                // only simulation code (an `initial` block) can call it
+                cx.diags.push(
+                    Diag::warning(
+                        "HDL-W10",
+                        func.loc,
+                        format!(
+                            "task '{}' with timing control left out: simulation only, no hardware",
+                            func.name
+                        ),
+                    )
+                    .with_objects(vec![func.name.clone()]),
+                );
+                continue;
+            }
+            let what = if func.is_task { "task" } else { "function" };
             let why = match func.errors.first() {
                 Some(e) => format!("not synthesizable ({})", e.message),
                 None if func.uses_string => "uses the simulation-only type 'string'".to_string(),
@@ -211,10 +282,7 @@ pub fn lower_design(
                 Diag::warning(
                     "HDL-W11",
                     func.loc,
-                    format!(
-                        "function '{}' is never called and {why}: left out",
-                        func.name
-                    ),
+                    format!("{what} '{}' is never called and {why}: left out", func.name),
                 )
                 .with_objects(vec![func.name.clone()]),
             );
@@ -270,7 +338,12 @@ impl<'a> Ctx<'a> {
                 all_params.push(p);
             }
         }
-        for p in &all_params {
+        // diagnostics of parameter values: given once per specialisation; a
+        // body localparam is evaluated again (in order) with the items
+        let mut pdiags: Vec<Diag> = Vec::new();
+        let n_header = m.params.len();
+        for (k, p) in all_params.iter().enumerate() {
+            let again = k >= n_header && p.local;
             if p.array.is_some() {
                 if !p.local && overrides.iter().any(|o| o.0 == p.name) {
                     ml.err(
@@ -279,7 +352,12 @@ impl<'a> Ctx<'a> {
                         format!("overriding parameter array '{}' is not supported", p.name),
                     );
                 }
+                let n0 = ml.cx.diags.len();
                 ml.param_array(p, p.name.clone());
+                let d: Vec<Diag> = ml.cx.diags.drain(n0..).collect();
+                if !again {
+                    pdiags.extend(d);
+                }
                 continue;
             }
             let ov = if p.local {
@@ -287,7 +365,12 @@ impl<'a> Ctx<'a> {
             } else {
                 overrides.iter().find(|o| o.0 == p.name).map(|o| o.1)
             };
-            let def = ml.const_eval(&p.value).unwrap_or(0);
+            let n0 = ml.cx.diags.len();
+            let def = ml.param_value(p).unwrap_or(0);
+            let d: Vec<Diag> = ml.cx.diags.drain(n0..).collect();
+            if !again {
+                pdiags.extend(d);
+            }
             let v = ov.unwrap_or(def);
             if ov.is_some() && v != def {
                 is_default = false;
@@ -320,6 +403,7 @@ impl<'a> Ctx<'a> {
         if let Some(d) = ml.cx.done.get(&key) {
             return Some(d.clone());
         }
+        ml.cx.diags.extend(pdiags);
         let spec = if is_default {
             name.to_string()
         } else {
@@ -363,6 +447,13 @@ struct ML<'c, 'a> {
     carrays: HashMap<String, CArray>,
     /// result variables of the functions being lowered, innermost last
     ret_stack: Vec<String>,
+    /// loops being unrolled in the current function or block, innermost last
+    loops: Vec<LoopFacts>,
+    /// loops being unrolled anywhere (also around the current function call)
+    loop_depth: u32,
+    /// inputs of each gate built inside a loop (op, a, b, c), to evaluate
+    /// loop conditions on the paths still in the loop
+    rev: HashMap<B, (&'static str, B, B, B)>,
 }
 
 const MAX_LOOP: usize = 1 << 16;
@@ -397,6 +488,9 @@ impl<'c, 'a> ML<'c, 'a> {
             iface_ports: HashMap::new(),
             carrays: HashMap::new(),
             ret_stack: Vec::new(),
+            loops: Vec::new(),
+            loop_depth: 0,
+            rev: HashMap::new(),
         }
     }
 
@@ -433,7 +527,7 @@ impl<'c, 'a> ML<'c, 'a> {
                 .flatten();
             let v = match ov {
                 Some(v) => v,
-                None => self.const_eval(&p.value).unwrap_or(0),
+                None => self.param_value(p).unwrap_or(0),
             };
             let w = self.param_width(&p.range);
             let k = self.scoped(&p.name);
@@ -607,7 +701,7 @@ impl<'c, 'a> ML<'c, 'a> {
                         local.push(p.name.clone());
                     }
                     Item::Param(p) => {
-                        let v = self.const_eval(&p.value).unwrap_or(0);
+                        let v = self.param_value(p).unwrap_or(0);
                         let w = self.param_width(&p.range);
                         self.consts.insert(format!("{pfx}{}", p.name), (v, w));
                         self.consts.insert(p.name.clone(), (v, w));
@@ -721,30 +815,32 @@ impl<'c, 'a> ML<'c, 'a> {
             }
         };
         match &p.value {
-            Expr::Pattern(items, def, l) => {
-                if let Some(d) = def {
-                    match self.const_eval(d) {
-                        Some(v) => vals.iter_mut().for_each(|x| *x = mask(v)),
-                        None => self.err("HDL-E05", l, "parameter value must be constant"),
-                    }
-                }
-                if !items.is_empty() && items.len() != n {
-                    self.err(
-                        "HDL-E05",
-                        l,
-                        format!(
-                            "assignment pattern has {} item(s) but parameter array '{}' has {n}",
-                            items.len(),
-                            p.name
-                        ),
-                    );
-                }
-                // the first item goes to the left bound of the declared range
-                for (k, it) in items.iter().enumerate().take(n) {
-                    let idx = if a <= b { a + k as i64 } else { a - k as i64 };
-                    match self.const_eval(it) {
-                        Some(v) => vals[(idx - lo) as usize] = mask(v),
-                        None => self.err("HDL-E05", it.loc(), "parameter value must be constant"),
+            Expr::Pattern(pat, l) => {
+                // the first positional item goes to the left bound of the declared range
+                let vrange = p.range.as_ref().and_then(|(x, y)| {
+                    Some((self.const_eval(x)? as i64, self.const_eval(y)? as i64))
+                });
+                let ety = TypeInfo {
+                    width,
+                    vrange,
+                    ..TypeInfo::default()
+                };
+                let slots: Vec<Slot> = bound_order(a, b)
+                    .map(|i| Slot {
+                        idx: Some(i),
+                        name: None,
+                        ty: ety.clone(),
+                    })
+                    .collect();
+                if let Some(items) = self.pattern_values(pat, l, &slots) {
+                    for (s, it) in slots.iter().zip(items) {
+                        let e = self.slot_value(&it, &s.ty);
+                        match self.const_eval(&e) {
+                            Some(v) => vals[(s.idx.unwrap_or(lo) - lo) as usize] = mask(v),
+                            None => {
+                                self.err("HDL-E05", it.loc(), "parameter value must be constant")
+                            }
+                        }
                     }
                 }
             }
@@ -758,6 +854,406 @@ impl<'c, 'a> ML<'c, 'a> {
             ),
         }
         self.carrays.insert(key, CArray { lo, width, vals });
+    }
+
+    /// Value of a scalar parameter; an assignment pattern is expanded
+    /// against the declared range (or 32 bits).
+    fn param_value(&mut self, p: &ParamDecl) -> Option<i128> {
+        if let Expr::Pattern(pat, l) = &p.value {
+            let width = self.param_width(&p.range);
+            let vrange = p
+                .range
+                .as_ref()
+                .and_then(|(x, y)| Some((self.const_eval(x)? as i64, self.const_eval(y)? as i64)));
+            let ti = TypeInfo {
+                width,
+                vrange,
+                ..TypeInfo::default()
+            };
+            let e = self.expand_pattern(pat, l, &ti)?;
+            return self.const_eval(&e);
+        }
+        self.const_eval(&p.value)
+    }
+
+    // ------------------------------------------------------------ assignment patterns
+    /// The elements of a packed type, left (most significant) first: struct
+    /// members, packed-array elements, or the bits of a plain vector.
+    fn type_slots(&self, ti: &TypeInfo) -> Vec<Slot> {
+        if !ti.fields.is_empty() {
+            return ti
+                .fields
+                .iter()
+                .map(|(n, _, t)| Slot {
+                    idx: None,
+                    name: Some(n.clone()),
+                    ty: t.clone(),
+                })
+                .collect();
+        }
+        if let Some((msb, lsb, et)) = &ti.elem {
+            return bound_order(*msb, *lsb)
+                .map(|i| Slot {
+                    idx: Some(i),
+                    name: None,
+                    ty: (**et).clone(),
+                })
+                .collect();
+        }
+        let (msb, lsb) = ti.vrange.unwrap_or((ti.width.max(1) as i64 - 1, 0));
+        bound_order(msb, lsb)
+            .map(|i| Slot {
+                idx: Some(i),
+                name: None,
+                ty: TypeInfo {
+                    width: 1,
+                    ..TypeInfo::default()
+                },
+            })
+            .collect()
+    }
+
+    /// Match pattern `p` against the elements `slots` of its target and
+    /// return the item of each element. Precedence (IEEE 1800-2017
+    /// §10.9.1): index or member key, then type key (the last matching one),
+    /// then `default`. Errors are HDL-E05 (and give None).
+    fn pattern_values(&mut self, p: &Pattern, l: &Loc, slots: &[Slot]) -> Option<Vec<Expr>> {
+        let n = slots.len();
+        if let Some(c) = &p.repl {
+            let Some(k) = self.const_eval(c) else {
+                self.err("HDL-E05", l, "pattern replication count must be constant");
+                return None;
+            };
+            let total = k.max(0) as usize * p.items.len();
+            if total != n || p.items.is_empty() {
+                self.err(
+                    "HDL-E05",
+                    l,
+                    format!(
+                        "replicated assignment pattern has {total} item(s) but its target has {n} element(s)"
+                    ),
+                );
+                return None;
+            }
+            return Some(
+                (0..n)
+                    .map(|i| p.items[i % p.items.len()].1.clone())
+                    .collect(),
+            );
+        }
+        let pos = p
+            .items
+            .iter()
+            .filter(|(k, _)| matches!(k, PatKey::Pos))
+            .count();
+        if pos > 0 && pos < p.items.len() {
+            self.err(
+                "HDL-E05",
+                l,
+                "assignment pattern mixes positional and keyed items",
+            );
+            return None;
+        }
+        if pos > 0 {
+            if pos != n {
+                self.err(
+                    "HDL-E05",
+                    l,
+                    format!(
+                        "assignment pattern has {pos} item(s) but its target has {n} element(s)"
+                    ),
+                );
+                return None;
+            }
+            return Some(p.items.iter().map(|x| x.1.clone()).collect());
+        }
+        let is_struct = slots.first().is_some_and(|s| s.name.is_some());
+        let mut by_slot: Vec<Option<Expr>> = vec![None; n];
+        let mut by_type: Vec<(TypeInfo, Expr)> = Vec::new();
+        let mut default: Option<Expr> = None;
+        for (k, v) in &p.items {
+            let vl = *v.loc();
+            let idx = match k {
+                PatKey::Pos => continue,
+                PatKey::Default => {
+                    if default.is_some() {
+                        self.err(
+                            "HDL-E05",
+                            &vl,
+                            "duplicate 'default' key in assignment pattern",
+                        );
+                        return None;
+                    }
+                    default = Some(v.clone());
+                    continue;
+                }
+                PatKey::Type(t) => {
+                    let pfx = self.scoped("");
+                    let ti = self.resolve_type(t, &vl, &pfx);
+                    by_type.push((ti, v.clone()));
+                    continue;
+                }
+                PatKey::Name(nm) => {
+                    if let Some(s) = slots.iter().position(|s| s.name.as_deref() == Some(nm)) {
+                        Some(s)
+                    } else if self.resolve_const(nm).is_none()
+                        && self.resolve(nm).is_none()
+                        && let Some(ti) = self.lookup_type(nm)
+                    {
+                        by_type.push((ti, v.clone()));
+                        continue;
+                    } else if is_struct {
+                        self.err(
+                            "HDL-E05",
+                            &vl,
+                            format!("assignment pattern key '{nm}' is not a member of the struct"),
+                        );
+                        return None;
+                    } else {
+                        None
+                    }
+                }
+                PatKey::Index(_) if is_struct => {
+                    self.err(
+                        "HDL-E05",
+                        &vl,
+                        "a struct assignment pattern needs member names as keys",
+                    );
+                    return None;
+                }
+                PatKey::Index(_) => None,
+            };
+            let s = match idx {
+                Some(s) => s,
+                None => {
+                    let ke = match k {
+                        PatKey::Name(nm) => Expr::Id(nm.clone(), vl),
+                        PatKey::Index(e) => e.clone(),
+                        _ => continue,
+                    };
+                    let Some(i) = self.const_eval(&ke) else {
+                        self.err("HDL-E05", &vl, "assignment pattern index must be constant");
+                        return None;
+                    };
+                    match slots.iter().position(|s| s.idx.map(i128::from) == Some(i)) {
+                        Some(s) => s,
+                        None => {
+                            self.err(
+                                "HDL-E05",
+                                &vl,
+                                format!("assignment pattern index {i} is out of range"),
+                            );
+                            return None;
+                        }
+                    }
+                }
+            };
+            if by_slot[s].is_some() {
+                let key = match (&slots[s].name, slots[s].idx) {
+                    (Some(nm), _) => nm.clone(),
+                    (None, Some(i)) => i.to_string(),
+                    _ => String::new(),
+                };
+                self.err(
+                    "HDL-E05",
+                    &vl,
+                    format!("duplicate key '{key}' in assignment pattern"),
+                );
+                return None;
+            }
+            by_slot[s] = Some(v.clone());
+        }
+        let mut out = Vec::with_capacity(n);
+        for (s, v) in slots.iter().zip(by_slot) {
+            let v = v
+                .or_else(|| {
+                    by_type
+                        .iter()
+                        .rev()
+                        .find(|(t, _)| same_type(t, &s.ty))
+                        .map(|x| x.1.clone())
+                })
+                .or_else(|| default.clone());
+            match v {
+                Some(v) => out.push(v),
+                None => {
+                    let what = match (&s.name, s.idx) {
+                        (Some(nm), _) => format!("member '{nm}'"),
+                        (None, Some(i)) => format!("element {i}"),
+                        _ => "an element".into(),
+                    };
+                    self.err(
+                        "HDL-E05",
+                        l,
+                        format!("assignment pattern gives no value to {what} and has no 'default'"),
+                    );
+                    return None;
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Item `v` of a pattern for an element of type `ty`: a nested pattern
+    /// is expanded against the element, anything else takes its width.
+    fn slot_value(&mut self, v: &Expr, ty: &TypeInfo) -> Expr {
+        let l = *v.loc();
+        let e = match v {
+            Expr::Pattern(q, ql) => self.expand_pattern(q, ql, ty).unwrap_or_else(|| v.clone()),
+            _ => v.clone(),
+        };
+        Expr::Cast(Box::new(num(ty.width.max(1) as i64, &l)), Box::new(e), l)
+    }
+
+    /// Expand pattern `p` against a packed target of type `ti`: a
+    /// concatenation of one sized item per element (first = most
+    /// significant). None keeps the 0.2.0 reading of a positional pattern
+    /// whose item count differs from the bit count of a plain vector (equal
+    /// slices of the target).
+    fn expand_pattern(&mut self, p: &Pattern, l: &Loc, ti: &TypeInfo) -> Option<Expr> {
+        let plain = ti.fields.is_empty() && ti.elem.is_none();
+        if plain
+            && p.repl.is_none()
+            && p.items.iter().all(|x| matches!(x.0, PatKey::Pos))
+            && p.items.len() != ti.width.max(1)
+        {
+            return None;
+        }
+        let slots = self.type_slots(ti);
+        let zero = || {
+            Expr::Cast(
+                Box::new(num(ti.width.max(1) as i64, l)),
+                Box::new(Expr::Fill(b'0', *l)),
+                *l,
+            )
+        };
+        let Some(vals) = self.pattern_values(p, l, &slots) else {
+            return Some(zero());
+        };
+        let items: Vec<Expr> = slots
+            .iter()
+            .zip(&vals)
+            .map(|(s, v)| self.slot_value(v, &s.ty))
+            .collect();
+        Some(Expr::Concat(items, *l))
+    }
+
+    /// Packed type of an assignment target (None: a memory or a
+    /// concatenation, whose shape is not one packed type).
+    fn target_type(&mut self, e: &Expr) -> Option<TypeInfo> {
+        if let Expr::Index(b, _, _) = e
+            && let Expr::Id(n, _) = &**b
+            && let Some(f) = self.resolve(n)
+            && self.vars[&f].array.is_some()
+        {
+            return Some(self.word_type(&f));
+        }
+        let n0 = self.cx.diags.len();
+        let tp = self.typed_part(e).map(|x| x.2);
+        self.cx.diags.truncate(n0);
+        if tp.is_some() {
+            return tp;
+        }
+        match e {
+            Expr::Id(n, _) => {
+                let f = self.resolve(n)?;
+                if self.vars[&f].array.is_some() {
+                    return None;
+                }
+                Some(self.var_type(&f))
+            }
+            Expr::Concat(..) => None,
+            _ => Some(TypeInfo {
+                width: self.self_width(e),
+                ..TypeInfo::default()
+            }),
+        }
+    }
+
+    /// Packed type of variable `full`.
+    fn var_type(&self, full: &str) -> TypeInfo {
+        if let Some(t) = self.vtypes.get(full) {
+            return t.clone();
+        }
+        let v = &self.vars[full];
+        TypeInfo {
+            width: v.width,
+            signed: v.signed,
+            vrange: v.range,
+            ..TypeInfo::default()
+        }
+    }
+
+    /// Type of one word of memory `full`.
+    fn word_type(&self, full: &str) -> TypeInfo {
+        self.var_type(full)
+    }
+
+    /// `rhs` with an assignment pattern expanded against the target `lhs`.
+    fn with_target(&mut self, lhs: &Expr, rhs: &Expr) -> Option<Expr> {
+        let Expr::Pattern(p, pl) = rhs else {
+            return None;
+        };
+        let ti = self.target_type(lhs)?;
+        self.expand_pattern(p, pl, &ti)
+    }
+
+    /// A whole-memory assignment `mem = '{...}` or `mem = other_mem`: one
+    /// (word, value) pair per word, left bound first. None when `lhs` is not
+    /// a memory.
+    fn memory_words(&mut self, lhs: &Expr, rhs: &Expr) -> Option<Vec<(Expr, Expr)>> {
+        let Expr::Id(n, l) = lhs else {
+            return None;
+        };
+        let f = self.resolve(n)?;
+        let (a, b) = self.vars[&f].array?;
+        let word = |i: i64| Expr::Index(Box::new(Expr::Id(n.clone(), *l)), Box::new(num(i, l)), *l);
+        match rhs {
+            Expr::Pattern(p, pl) => {
+                let ty = self.word_type(&f);
+                let slots: Vec<Slot> = bound_order(a, b)
+                    .map(|i| Slot {
+                        idx: Some(i),
+                        name: None,
+                        ty: ty.clone(),
+                    })
+                    .collect();
+                let vals = self.pattern_values(p, pl, &slots).unwrap_or_default();
+                Some(
+                    slots
+                        .iter()
+                        .zip(vals)
+                        .map(|(s, v)| (word(s.idx.unwrap_or(a)), v))
+                        .collect(),
+                )
+            }
+            Expr::Id(m, ml) => {
+                let g = self.resolve(m)?;
+                let (c, d) = self.vars[&g].array?;
+                if (a - b).abs() != (c - d).abs() {
+                    self.err(
+                        "HDL-E05",
+                        ml,
+                        format!("memories '{n}' and '{m}' have different sizes"),
+                    );
+                    return Some(Vec::new());
+                }
+                Some(
+                    bound_order(a, b)
+                        .zip(bound_order(c, d))
+                        .map(|(i, j)| {
+                            let src = Expr::Index(
+                                Box::new(Expr::Id(m.clone(), *ml)),
+                                Box::new(num(j, ml)),
+                                *ml,
+                            );
+                            (word(i), src)
+                        })
+                        .collect(),
+                )
+            }
+            _ => None,
+        }
     }
 
     fn resolve_carray(&self, n: &str) -> Option<&CArray> {
@@ -813,34 +1309,37 @@ impl<'c, 'a> ML<'c, 'a> {
         out
     }
 
-    /// Width of a function result.
-    fn func_width(&mut self, func: &Function) -> (Option<(i64, i64)>, usize, bool) {
+    /// Width of a function result, and its struct or packed-array type.
+    fn func_width(&mut self, func: &Function) -> Shape {
         if let Some(t) = &func.ty {
             let pfx = self.scoped("");
             let ti = self.resolve_type(t, &func.loc, &pfx);
             let r = (ti.width > 1).then(|| (ti.width as i64 - 1, 0));
-            return (r, ti.width.max(1), ti.signed);
+            let agg = (!ti.fields.is_empty() || ti.elem.is_some()).then(|| ti.clone());
+            return (r, ti.width.max(1), ti.signed, agg);
         }
         let r = self.eval_range(&func.range, &func.loc);
         let w = r
             .map(|(x, y)| (x - y).unsigned_abs() as usize + 1)
             .unwrap_or(1);
-        (r, w, false)
+        (r, w, false, None)
     }
 
-    /// Range, width and signedness of a function argument or local.
-    fn decl_shape(&mut self, d: &VarDecl) -> (Option<(i64, i64)>, usize, bool) {
+    /// Range, width and signedness of a function argument or local, and its
+    /// struct or packed-array type.
+    fn decl_shape(&mut self, d: &VarDecl) -> Shape {
         if let Some(t) = &d.ty {
             let pfx = self.scoped("");
             let ti = self.resolve_type(t, &d.loc, &pfx);
             let r = (ti.width > 1).then(|| (ti.width as i64 - 1, 0));
-            return (r, ti.width.max(1), d.signed || ti.signed);
+            let agg = (!ti.fields.is_empty() || ti.elem.is_some()).then(|| ti.clone());
+            return (r, ti.width.max(1), d.signed || ti.signed, agg);
         }
         let r = self.eval_range(&d.range, &d.loc);
         let w = r
             .map(|(x, y)| (x - y).unsigned_abs() as usize + 1)
             .unwrap_or(1);
-        (r, w, d.signed)
+        (r, w, d.signed, None)
     }
 
     /// Text of an elaboration task `$error("fmt %0d", x)` (§20.11).
@@ -1245,7 +1744,7 @@ impl<'c, 'a> ML<'c, 'a> {
                 Item::Param(p) if decl_pass => {
                     // body localparams that depend on others: evaluate in order (module params were pre-evaluated)
                     if p.local || self.scopes.len() > 1 {
-                        let v = self.const_eval(&p.value).unwrap_or(0);
+                        let v = self.param_value(p).unwrap_or(0);
                         let k = self.scoped(&p.name);
                         self.consts.insert(k, (v, 32));
                     }
@@ -1626,10 +2125,16 @@ impl<'c, 'a> ML<'c, 'a> {
     }
     fn cached(&mut self, op: &'static str, a: B, b: B, c: B, f: impl FnOnce(&mut Self) -> B) -> B {
         if let Some(&r) = self.cache.get(&(op, a, b, c)) {
+            if self.loop_depth > 0 {
+                self.rev.entry(r).or_insert((op, a, b, c));
+            }
             return r;
         }
         let r = f(self);
         self.cache.insert((op, a, b, c), r);
+        if self.loop_depth > 0 {
+            self.rev.insert(r, (op, a, b, c));
+        }
         r
     }
     fn and(&mut self, a: B, b: B, l: &Loc) -> B {
@@ -1797,6 +2302,144 @@ impl<'c, 'a> ML<'c, 'a> {
 
     // ------------------------------------------------------------ constants
     fn const_eval(&mut self, e: &Expr) -> Option<i128> {
+        self.const_eval_in(e, &mut None)
+    }
+
+    /// Value of bit `root` on the paths still in the innermost loop (every
+    /// `break`/`return` flag of that loop is 0 there), or None when it
+    /// depends on a signal. Walks the gates built inside loops without
+    /// building any.
+    fn eval_live(&self, root: B, memo: &mut HashMap<u32, Option<bool>>) -> Option<bool> {
+        let facts = self.loops.last();
+        let mut stack = vec![(root, false)];
+        while let Some((b, expanded)) = stack.pop() {
+            let B::N(id) = b else { continue };
+            if memo.contains_key(&id) {
+                continue;
+            }
+            if facts.is_some_and(|f| f.left.contains(&b) || f.dones.contains(&b)) {
+                memo.insert(id, Some(false));
+                continue;
+            }
+            let Some(&(op, x, y, z)) = self.rev.get(&b) else {
+                memo.insert(id, None);
+                continue;
+            };
+            if !expanded {
+                stack.push((b, true));
+                for c in [x, y, z] {
+                    if let B::N(cid) = c
+                        && !memo.contains_key(&cid)
+                    {
+                        stack.push((c, false));
+                    }
+                }
+                continue;
+            }
+            let v = |c: B| match c {
+                B::C0 => Some(false),
+                B::C1 => Some(true),
+                B::N(i) => memo.get(&i).copied().flatten(),
+            };
+            let (p, q, r) = (v(x), v(y), v(z));
+            let out = match op {
+                "inv" => p.map(|a| !a),
+                "and" => match (p, q) {
+                    (Some(false), _) | (_, Some(false)) => Some(false),
+                    (Some(true), Some(true)) => Some(true),
+                    _ => None,
+                },
+                "or" => match (p, q) {
+                    (Some(true), _) | (_, Some(true)) => Some(true),
+                    (Some(false), Some(false)) => Some(false),
+                    _ => None,
+                },
+                "xor" => match (p, q) {
+                    (Some(a), Some(c)) => Some(a ^ c),
+                    _ => None,
+                },
+                // Y = s ? b : a, cached as (s, a, b)
+                "mux" => match p {
+                    Some(true) => r,
+                    Some(false) => q,
+                    None if q.is_some() && q == r => q,
+                    None => None,
+                },
+                _ => None,
+            };
+            memo.insert(id, out);
+        }
+        match root {
+            B::C0 => Some(false),
+            B::C1 => Some(true),
+            B::N(i) => memo.get(&i).copied().flatten(),
+        }
+    }
+
+    /// Current value of variable `full` in a procedural block, on the paths
+    /// still in the innermost loop (None: not a constant there).
+    fn live_value(&mut self, full: &str, le: &mut LiveEnv<'_>) -> Option<i128> {
+        let var = self.vars.get(full)?;
+        if var.array.is_some() || var.width > 127 {
+            return None;
+        }
+        let (signed, width) = (var.signed, var.width);
+        if !(le.env.vals.contains_key(full)
+            && (le.mode == Mode::Comb || le.env.blocking.contains(full)))
+        {
+            return None;
+        }
+        let bits = le.env.vals[full].clone();
+        let mut v: i128 = 0;
+        for (i, bv) in bits.iter().enumerate().take(width) {
+            let bit = match *bv {
+                BV::Hold => return None,
+                BV::Load(b) => self.eval_live(b, &mut le.memo)?,
+                BV::Cond(en, d) => match self.eval_live(en, &mut le.memo)? {
+                    true => self.eval_live(d, &mut le.memo)?,
+                    false => return None,
+                },
+            };
+            if bit {
+                v |= 1 << i;
+            }
+        }
+        if signed && width > 0 && (v >> (width - 1)) & 1 == 1 {
+            v -= 1 << width;
+        }
+        Some(v)
+    }
+
+    /// Is the loop test `c` true? Constant, or constant on every path still
+    /// in the loop; otherwise HDL-E05 naming the loop (`what`) and None.
+    fn loop_test(&mut self, what: &str, c: &Expr, env: &Env, mode: Mode, l: &Loc) -> Option<bool> {
+        let mut le = Some(LiveEnv {
+            env,
+            mode,
+            memo: HashMap::new(),
+        });
+        match self.const_eval_in(c, &mut le) {
+            Some(v) => Some(v != 0),
+            None => {
+                self.cx.diags.push(
+                    Diag::error(
+                        "HDL-E05",
+                        *l,
+                        format!(
+                            "{what} condition depends on a signal: it must be constant on every pass to be unrolled"
+                        ),
+                    )
+                    .with_objects(vec![what.to_string()]),
+                );
+                None
+            }
+        }
+    }
+
+    /// Like `const_eval`, but variables take their current value in a
+    /// procedural block on the paths that are still in the innermost loop
+    /// (a loop condition).
+    fn const_eval_in(&mut self, e: &Expr, ee: &mut Option<LiveEnv<'_>>) -> Option<i128> {
         Some(match e {
             Expr::Num {
                 bits,
@@ -1817,9 +2460,16 @@ impl<'c, 'a> ML<'c, 'a> {
                 v
             }
             Expr::Fill(c, _) => i128::from(*c == b'1'),
-            Expr::Id(n, _) => self.resolve_const(n)?.0,
+            Expr::Id(n, _) => match self.resolve_const(n) {
+                Some(c) => c.0,
+                None => {
+                    let le = ee.as_mut()?;
+                    let full = self.resolve(n)?;
+                    self.live_value(&full, le)?
+                }
+            },
             Expr::Unary(op, a, _) => {
-                let a = self.const_eval(a)?;
+                let a = self.const_eval_in(a, ee)?;
                 match *op {
                     "-" => -a,
                     "+" => a,
@@ -1831,7 +2481,7 @@ impl<'c, 'a> ML<'c, 'a> {
                 }
             }
             Expr::Binary(op, a, b, _) => {
-                let (a, b) = (self.const_eval(a)?, self.const_eval(b)?);
+                let (a, b) = (self.const_eval_in(a, ee)?, self.const_eval_in(b, ee)?);
                 match *op {
                     "+" => a.wrapping_add(b),
                     "-" => a.wrapping_sub(b),
@@ -1857,14 +2507,14 @@ impl<'c, 'a> ML<'c, 'a> {
                 }
             }
             Expr::Ternary(c, a, b, _) => {
-                if self.const_eval(c)? != 0 {
-                    self.const_eval(a)?
+                if self.const_eval_in(c, ee)? != 0 {
+                    self.const_eval_in(a, ee)?
                 } else {
-                    self.const_eval(b)?
+                    self.const_eval_in(b, ee)?
                 }
             }
             Expr::Call(f, args, _) if f == "$clog2" => {
-                let v = self.const_eval(args.first()?)?;
+                let v = self.const_eval_in(args.first()?, ee)?;
                 if v <= 1 {
                     0
                 } else {
@@ -1872,7 +2522,7 @@ impl<'c, 'a> ML<'c, 'a> {
                 }
             }
             Expr::Call(f, args, _) if f == "$signed" || f == "$unsigned" => {
-                self.const_eval(args.first()?)?
+                self.const_eval_in(args.first()?, ee)?
             }
             Expr::Call(f, args, _) if f == "$bits" => {
                 let a = args.first()?;
@@ -1889,31 +2539,47 @@ impl<'c, 'a> ML<'c, 'a> {
             {
                 let Expr::Id(n, _) = &**b else { return None };
                 let a = self.resolve_carray(n)?.clone();
-                a.get(self.const_eval(i)?)?
+                a.get(self.const_eval_in(i, ee)?)?
             }
             Expr::Concat(v, _) => {
                 let mut acc: i128 = 0;
                 for e in v {
                     let w = self.self_width(e);
-                    let x = self.const_eval(e)?;
+                    let x = self.const_eval_in(e, ee)?;
                     acc = (acc << w) | (x & ((1i128 << w.min(126)) - 1));
                 }
                 acc
             }
+            Expr::Index(b, i, _)
+                if ee.is_some()
+                    && matches!(&**b, Expr::Id(n, _)
+                        if self.resolve_const(n).is_none() && self.resolve(n).is_some()) =>
+            {
+                // a bit or a memory word of a variable, by its declared index
+                let Expr::Id(n, _) = &**b else { return None };
+                let full = self.resolve(n)?;
+                let i = self.const_eval_in(i, ee)?;
+                if self.vars[&full].array.is_some() {
+                    let word = format!("{full}[{i}]");
+                    return self.live_value(&word, ee.as_mut()?);
+                }
+                let pos = self.vars[&full].index_to_pos(i64::try_from(i).ok()?)?;
+                (self.live_value(&full, ee.as_mut()?)? >> pos.min(126)) & 1
+            }
             Expr::Index(b, i, _) => {
-                let v = self.const_eval(b)?;
-                let i = self.const_eval(i)?;
+                let v = self.const_eval_in(b, ee)?;
+                let i = self.const_eval_in(i, ee)?;
                 (v >> i.clamp(0, 126)) & 1
             }
             Expr::Range(b, hi, lo, _) => {
-                let v = self.const_eval(b)?;
-                let (hi, lo) = (self.const_eval(hi)?, self.const_eval(lo)?);
+                let v = self.const_eval_in(b, ee)?;
+                let (hi, lo) = (self.const_eval_in(hi, ee)?, self.const_eval_in(lo, ee)?);
                 let w = (hi - lo).unsigned_abs().min(126) as u32 + 1;
                 (v >> lo.clamp(0, 126)) & ((1i128 << w) - 1)
             }
             Expr::Cast(n, e, _) => {
-                let n = self.const_eval(n)?.clamp(1, 126) as u32;
-                self.const_eval(e)? & ((1i128 << n) - 1)
+                let n = self.const_eval_in(n, ee)?.clamp(1, 126) as u32;
+                self.const_eval_in(e, ee)? & ((1i128 << n) - 1)
             }
             _ => return None,
         })
@@ -1978,16 +2644,23 @@ impl<'c, 'a> ML<'c, 'a> {
                 "$signed" | "$unsigned" => args.first().map(|a| self.self_width(a)).unwrap_or(1),
                 "$clog2" | "$bits" => 32,
                 _ => match self.funcs.get(f).copied() {
-                    Some(func) => self.func_width(func).1,
+                    Some(func) if !func.is_task => self.func_width(func).1,
+                    Some(_) => 1,
                     None => 1,
                 },
             },
             Expr::Str(s, _) => s.len() * 8,
             Expr::Cast(n, _, _) => self.const_eval(n).unwrap_or(1).max(1) as usize,
             Expr::Member(..) => 1,
-            Expr::Pattern(v, d, _) => match d {
-                Some(d) if v.is_empty() => self.self_width(d),
-                _ => v.iter().map(|x| self.self_width(x)).sum(),
+            Expr::Pattern(p, _) => match p.items.as_slice() {
+                [(PatKey::Default, d)] => self.self_width(d),
+                v => {
+                    let one: usize = v.iter().map(|x| self.self_width(&x.1)).sum();
+                    match &p.repl {
+                        Some(c) => self.const_eval(c).unwrap_or(1).clamp(0, 1 << 20) as usize * one,
+                        None => one,
+                    }
+                }
             },
         }
     }
@@ -2058,20 +2731,17 @@ impl<'c, 'a> ML<'c, 'a> {
             }
             Expr::Fill(c, _) => vec![if *c == b'1' { B::C1 } else { B::C0 }; w],
             Expr::Str(..) | Expr::Member(..) | Expr::Cast(..) => vec![B::C0; w],
-            Expr::Pattern(v, d, _) => {
-                if v.is_empty() {
-                    // '{default: x}: x repeated over the target
-                    let Some(d) = d else {
-                        return vec![B::C0; w];
-                    };
-                    let dw = self.self_width(d).max(1);
-                    if !w.is_multiple_of(dw) {
-                        return self.ex(d, w, env);
-                    }
-                    let one = self.ex(d, dw, env);
-                    return (0..w).map(|i| one[i % dw]).collect();
+            Expr::Pattern(p, pl) => {
+                // no known target type: the elements are the bits of a w-bit vector
+                let ti = TypeInfo {
+                    width: w,
+                    ..TypeInfo::default()
+                };
+                if let Some(e) = self.expand_pattern(p, pl, &ti) {
+                    return self.ex(&e, w, env);
                 }
-                // positional items: one element each, the first most significant
+                // 0.2.0 reading: positional items, equal slices, the first most significant
+                let v: Vec<&Expr> = p.items.iter().map(|x| &x.1).collect();
                 let ew = if w.is_multiple_of(v.len()) {
                     Some(w / v.len())
                 } else {
@@ -2505,125 +3175,286 @@ impl<'c, 'a> ML<'c, 'a> {
                 );
                 vec![B::C0; w]
             }
-            _ => {
-                let Some(func) = self.funcs.get(f).copied() else {
-                    self.err("HDL-E05", l, format!("function '{f}' is not defined"));
-                    return vec![B::C0; w];
-                };
-                let first_call = self.cx.called.insert((func.name.clone(), func.loc));
-                if !func.errors.is_empty() {
-                    // syntax errors of a function are reported once it is used
-                    if first_call {
-                        self.cx.diags.extend(func.errors.iter().cloned());
-                    }
-                    return vec![B::C0; w];
-                }
-                if func.uses_string {
-                    self.err(
+            _ => self.user_call(f, args, w, env, l, false),
+        }
+    }
+
+    /// Call of a user function or task, expanded inline at the call site
+    /// (`as_stmt`: a call statement). Arguments are evaluated in the caller;
+    /// after the body, `output`/`inout`/`ref` arguments are assigned to
+    /// their actuals from left to right (IEEE 1800-2017 §13.5). A function
+    /// runs in a private environment; a task runs in the caller's, so its
+    /// writes to module variables take effect.
+    fn user_call(
+        &mut self,
+        f: &str,
+        args: &[Expr],
+        w: usize,
+        env: &mut Option<(&mut Env, Mode)>,
+        l: &Loc,
+        as_stmt: bool,
+    ) -> Vec<B> {
+        let Some(func) = self.funcs.get(f).copied() else {
+            self.err("HDL-E05", l, format!("function '{f}' is not defined"));
+            return vec![B::C0; w];
+        };
+        let what = if func.is_task { "task" } else { "function" };
+        let first_call = self.cx.called.insert((func.name.clone(), func.loc));
+        if func.is_task && func.timing {
+            if first_call {
+                self.cx.diags.push(
+                    Diag::error(
                         "HDL-E02",
-                        l,
-                        format!("function '{f}' uses the simulation-only type 'string'"),
-                    );
-                    return vec![B::C0; w];
-                }
-                if self.func_depth > 16 {
-                    self.err(
-                        "HDL-E05",
-                        l,
-                        format!("function '{f}' recursion is not supported"),
-                    );
-                    return vec![B::C0; w];
-                }
-                if args.len() != func.inputs.len() {
-                    self.err(
-                        "HDL-E05",
-                        l,
-                        format!("function '{f}' expects {} argument(s)", func.inputs.len()),
-                    );
-                    return vec![B::C0; w];
-                }
-                // evaluate arguments in the caller context
-                let mut argv = Vec::new();
-                for (a, inp) in args.iter().zip(&func.inputs) {
-                    let (r, iw, sg) = self.decl_shape(inp);
-                    argv.push((inp, r, iw, sg, self.ex(a, iw, env)));
-                }
-                // function scope: temporaries named `<f>.<var>` shadowing via a private scope
-                self.func_depth += 1;
-                let pfx = format!("{}{}$f{}.", self.scopes.last().unwrap(), f, self.func_depth);
-                self.scopes.push(pfx.clone());
-                let mut fenv = Env::default();
-                let (fr, fw, fsigned) = self.func_width(func);
-                self.vars.insert(
-                    format!("{pfx}{f}"),
-                    Var {
-                        range: fr,
-                        width: fw,
-                        dir: None,
-                        signed: fsigned,
-                        array: None,
-                        bits: None,
-                        loc: func.loc,
-                        temp: true,
-                    },
+                        *l,
+                        format!(
+                            "task '{f}' has timing control (#, @, wait) and is not synthesizable"
+                        ),
+                    )
+                    .with_objects(vec![f.to_string()]),
                 );
-                for (inp, r, iw, sg, bits) in argv {
-                    let k = format!("{pfx}{}", inp.name);
-                    self.vars.insert(
-                        k.clone(),
-                        Var {
-                            range: r,
-                            width: iw,
-                            dir: None,
-                            signed: sg,
-                            array: None,
-                            bits: None,
-                            loc: inp.loc,
-                            temp: true,
-                        },
-                    );
-                    fenv.vals
-                        .insert(k.clone(), bits.into_iter().map(BV::Load).collect());
-                    fenv.blocking.insert(k);
+            }
+            return vec![B::C0; w];
+        }
+        if !func.errors.is_empty() {
+            // syntax errors of a function are reported once it is used
+            if first_call {
+                self.cx.diags.extend(func.errors.iter().cloned());
+            }
+            return vec![B::C0; w];
+        }
+        if func.uses_string {
+            self.err(
+                "HDL-E02",
+                l,
+                format!("{what} '{f}' uses the simulation-only type 'string'"),
+            );
+            return vec![B::C0; w];
+        }
+        if func.is_task && !as_stmt {
+            self.err(
+                "HDL-E05",
+                l,
+                format!("task '{f}' is called in an expression: call it as a statement"),
+            );
+            return vec![B::C0; w];
+        }
+        if self.func_depth > 16 {
+            self.err(
+                "HDL-E05",
+                l,
+                format!("{what} '{f}' recursion is not supported"),
+            );
+            return vec![B::C0; w];
+        }
+        let required = func
+            .args
+            .iter()
+            .rposition(|a| a.init.is_none())
+            .map_or(0, |k| k + 1);
+        if args.len() > func.args.len() || args.len() < required {
+            self.err(
+                "HDL-E05",
+                l,
+                format!("{what} '{f}' expects {} argument(s)", func.args.len()),
+            );
+            return vec![B::C0; w];
+        }
+        // output, inout and ref arguments need an assignable actual
+        let mut bad = false;
+        for (k, (a, fa)) in args.iter().zip(&func.args).enumerate() {
+            let dir = fa.dir.unwrap_or(Dir::Input);
+            if dir == Dir::Input {
+                continue;
+            }
+            let dname = if dir == Dir::Output {
+                "output"
+            } else {
+                "inout"
+            };
+            if !self.is_assignable(a) {
+                self.cx.diags.push(
+                    Diag::error(
+                        "HDL-E05",
+                        *a.loc(),
+                        format!(
+                            "argument {} ('{}') of {what} '{f}' is an {dname}: its actual must be a variable",
+                            k + 1,
+                            fa.name
+                        ),
+                    )
+                    .with_objects(vec![f.to_string(), fa.name.clone()]),
+                );
+                bad = true;
+            } else if env.is_none() {
+                self.err(
+                    "HDL-E05",
+                    l,
+                    format!(
+                        "{what} '{f}' has an {dname} argument and cannot be called in a continuous assignment"
+                    ),
+                );
+                bad = true;
+                break;
+            }
+        }
+        if bad {
+            return vec![B::C0; w];
+        }
+        // evaluate arguments in the caller context (defaults for missing ones)
+        let mut argv = Vec::new();
+        for (k, fa) in func.args.iter().enumerate() {
+            let shape = self.decl_shape(fa);
+            let dir = fa.dir.unwrap_or(Dir::Input);
+            let bits = match (dir, args.get(k).or(fa.init.as_ref())) {
+                (Dir::Output, _) | (_, None) => None,
+                (_, Some(a)) => Some(self.ex(a, shape.1, env)),
+            };
+            argv.push((fa, shape, bits));
+        }
+        // function scope: temporaries named `<f>$f<depth>.<var>`
+        self.func_depth += 1;
+        let pfx = format!("{}{}$f{}.", self.scopes.last().unwrap(), f, self.func_depth);
+        self.scopes.push(pfx.clone());
+        let temp = |s: &mut Self, k: String, shape: Shape, loc: Loc| {
+            let (r, tw, sg, agg) = shape;
+            s.vars.insert(
+                k.clone(),
+                Var {
+                    range: r,
+                    width: tw,
+                    dir: None,
+                    signed: sg,
+                    array: None,
+                    bits: None,
+                    loc,
+                    temp: true,
+                },
+            );
+            if let Some(t) = agg {
+                s.vtypes.insert(k, t);
+            }
+        };
+        let rshape = if func.is_task {
+            (None, 1, false, None)
+        } else {
+            self.func_width(func)
+        };
+        let rk = format!("{pfx}{f}");
+        temp(self, rk.clone(), rshape, func.loc);
+        let mut init: Vec<(String, Vec<B>)> = Vec::new();
+        for (fa, shape, bits) in &argv {
+            let k = format!("{pfx}{}", fa.name);
+            temp(self, k.clone(), shape.clone(), fa.loc);
+            if let Some(b) = bits {
+                init.push((k, b.clone()));
+            }
+        }
+        for lv in &func.locals {
+            let shape = self.decl_shape(lv);
+            temp(self, format!("{pfx}{}", lv.name), shape, lv.loc);
+        }
+        let saved_owner = self.owner.clone();
+        let saved_loops = std::mem::take(&mut self.loops);
+        self.ret_stack.push(rk.clone());
+        let mut fenv = Env::default();
+        // a task runs in the caller's environment (and mode)
+        let (benv, mode): (&mut Env, Mode) = match env {
+            Some((ce, m)) if func.is_task => (&mut **ce, *m),
+            _ => (&mut fenv, Mode::Comb),
+        };
+        let saved_flags = (benv.done, benv.brk, benv.cont);
+        (benv.done, benv.brk, benv.cont) = (B::C0, B::C0, B::C0);
+        for (k, b) in init {
+            benv.vals
+                .insert(k.clone(), b.into_iter().map(BV::Load).collect());
+            benv.blocking.insert(k);
+        }
+        self.exec(&func.body, benv, mode);
+        (benv.done, benv.brk, benv.cont) = saved_flags;
+        self.ret_stack.pop();
+        self.loops = saved_loops;
+        let res = self.materialize(&rk, benv);
+        let mut outs = Vec::new();
+        for (k, (a, fa)) in args.iter().zip(&func.args).enumerate() {
+            if fa.dir.unwrap_or(Dir::Input) != Dir::Input {
+                let v = self.materialize(&format!("{pfx}{}", fa.name), benv);
+                outs.push((a, v, argv[k].1.2));
+            }
+        }
+        // drop function temporaries
+        benv.vals.retain(|k, _| !k.starts_with(&pfx));
+        benv.blocking.retain(|k| !k.starts_with(&pfx));
+        self.vars.retain(|k, _| !k.starts_with(&pfx));
+        self.vtypes.retain(|k, _| !k.starts_with(&pfx));
+        self.scopes.pop();
+        self.func_depth -= 1;
+        self.owner = saved_owner;
+        // outputs back to their actuals, left to right
+        if let Some((ce, m)) = env {
+            for (a, v, signed) in outs {
+                self.assign_bits(true, a, v, signed, ce, *m, l);
+            }
+        }
+        let mut res = res;
+        res.truncate(w);
+        self.extend(res, w, false)
+    }
+
+    /// Can `e` be written (an output argument's actual)?
+    fn is_assignable(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Member(..) => e.root().is_some_and(|r| self.resolve(r).is_some()),
+            Expr::Index(b, _, _) | Expr::Range(b, _, _, _) | Expr::Part(b, _, _, _, _)
+                if matches!(**b, Expr::Member(..)) =>
+            {
+                self.is_assignable(b)
+            }
+            Expr::Concat(v, _) => v.iter().all(|x| self.is_assignable(x)),
+            _ => self.is_lvalue_like(e),
+        }
+    }
+
+    /// Assign `v` (LSB-first; `signed` for the extension) to lvalue `lhs`.
+    #[allow(clippy::too_many_arguments)]
+    fn assign_bits(
+        &mut self,
+        blocking: bool,
+        lhs: &Expr,
+        mut v: Vec<B>,
+        signed: bool,
+        env: &mut Env,
+        mode: Mode,
+        loc: &Loc,
+    ) {
+        let tg = {
+            let mut e = Some((&mut *env, mode));
+            self.targets(lhs, &mut e)
+        };
+        let Some(tg) = tg else { return };
+        v.truncate(tg.len());
+        let v = self.extend(v, tg.len(), signed);
+        self.write_targets(tg, v, blocking, env, loc);
+    }
+
+    /// Write bits `v` to targets `tg` in `env`.
+    fn write_targets(&mut self, tg: Targets, v: Vec<B>, blocking: bool, env: &mut Env, loc: &Loc) {
+        for (alts, b) in tg.into_iter().zip(v) {
+            for (var, pos, cond) in alts {
+                let width = self.vars[&var].width;
+                let entry = env
+                    .vals
+                    .entry(var.clone())
+                    .or_insert_with(|| vec![BV::Hold; width]);
+                entry[pos] = match cond {
+                    None => BV::Load(b),
+                    Some(c) => {
+                        let old = entry[pos];
+                        self.merge(c, BV::Load(b), old, loc)
+                    }
+                };
+                if blocking {
+                    env.blocking.insert(var.clone());
                 }
-                for lv in &func.locals {
-                    let (r, lw, sg) = self.decl_shape(lv);
-                    self.vars.insert(
-                        format!("{pfx}{}", lv.name),
-                        Var {
-                            range: r,
-                            width: lw,
-                            dir: None,
-                            signed: sg,
-                            array: None,
-                            bits: None,
-                            loc: lv.loc,
-                            temp: true,
-                        },
-                    );
-                }
-                let saved_owner = self.owner.clone();
-                self.ret_stack.push(format!("{pfx}{f}"));
-                self.exec(&func.body, &mut fenv, Mode::Comb);
-                self.ret_stack.pop();
-                let rk = format!("{pfx}{f}");
-                let res = self.materialize(&rk, &fenv);
-                // drop function temporaries
-                let keys: Vec<String> = self
-                    .vars
-                    .keys()
-                    .filter(|k| k.starts_with(&pfx))
-                    .cloned()
-                    .collect();
-                for k in keys {
-                    self.vars.remove(&k);
-                }
-                self.scopes.pop();
-                self.func_depth -= 1;
-                self.owner = saved_owner;
-                let mut res = res;
-                res.truncate(w);
-                self.extend(res, w, false)
             }
         }
     }
@@ -3095,6 +3926,14 @@ impl<'c, 'a> ML<'c, 'a> {
 
     // ------------------------------------------------------------ continuous assign
     fn cont_assign(&mut self, lhs: &Expr, rhs: &Expr, loc: &Loc) {
+        if let Some(words) = self.memory_words(lhs, rhs) {
+            for (wl, wr) in words {
+                self.cont_assign(&wl, &wr, loc);
+            }
+            return;
+        }
+        let expanded = self.with_target(lhs, rhs);
+        let rhs = expanded.as_ref().unwrap_or(rhs);
         let owner = lhs.root().map(|r| self.scoped(r)).unwrap_or_default();
         self.set_owner(&owner);
         let mut none: Option<(&mut Env, Mode)> = None;
@@ -3131,10 +3970,25 @@ impl<'c, 'a> ML<'c, 'a> {
     }
 
     // ------------------------------------------------------------ procedural blocks
-    /// Execute `x` unless a `return` already left the function: under a
-    /// conditional `return`, its effect is kept only where none happened.
+    /// Execute `x` unless a `return`, `break` or `continue` already left:
+    /// under a conditional one, its effect is kept only where none happened.
     fn exec_guarded(&mut self, x: &Stmt, env: &mut Env, mode: Mode) {
-        match env.done {
+        if let Some(f) = self.loops.last_mut() {
+            if let B::N(_) = env.brk {
+                f.left.insert(env.brk);
+            }
+            if let B::N(_) = env.done {
+                f.dones.insert(env.done);
+            }
+        }
+        let l = Loc::none();
+        let skip = if env.brk == B::C0 && env.cont == B::C0 {
+            env.done
+        } else {
+            let bc = self.or(env.brk, env.cont, &l);
+            self.or(env.done, bc, &l)
+        };
+        match skip {
             B::C1 => {}
             B::C0 => self.exec(x, env, mode),
             c => {
@@ -3142,10 +3996,74 @@ impl<'c, 'a> ML<'c, 'a> {
                 self.exec(x, env, mode);
                 let after = std::mem::take(env);
                 let mut out = before.clone();
-                self.join(c, before, after, &mut out, &Loc::none());
+                self.join(c, before, after, &mut out, &l);
                 *env = out;
             }
         }
+    }
+
+    /// Unroll a loop (IEEE 1800-2017 §12.7). Before each pass `next` says
+    /// whether to run it (None: stop, an error was given); `fixed`: a pass
+    /// that changes nothing would repeat forever (no loop variable outside
+    /// the environment). `break` and `continue` are flags beside the `done`
+    /// flag of `return`.
+    #[allow(clippy::too_many_arguments)]
+    fn unroll(
+        &mut self,
+        what: &str,
+        loc: &Loc,
+        body: &Stmt,
+        env: &mut Env,
+        mode: Mode,
+        fixed: bool,
+        next: &mut dyn FnMut(&mut Self, &Env, usize) -> Option<bool>,
+    ) {
+        let saved = (env.brk, env.cont);
+        (env.brk, env.cont) = (B::C0, B::C0);
+        self.loops.push(LoopFacts::default());
+        self.loop_depth += 1;
+        let mut n = 0;
+        loop {
+            if env.brk == B::C1 || env.done == B::C1 {
+                break;
+            }
+            if next(self, env, n) != Some(true) {
+                break;
+            }
+            n += 1;
+            if n > MAX_LOOP {
+                self.cx.diags.push(
+                    Diag::error("HDL-E05", *loc, format!("{what} does not terminate"))
+                        .with_objects(vec![what.to_string()]),
+                );
+                break;
+            }
+            let before = fixed.then(|| env.clone());
+            self.exec_guarded(body, env, mode);
+            env.cont = B::C0;
+            if before.is_some_and(|b| b == *env) {
+                self.cx.diags.push(
+                    Diag::error(
+                        "HDL-E05",
+                        *loc,
+                        format!("{what} does not terminate: a pass changes nothing"),
+                    )
+                    .with_objects(vec![what.to_string()]),
+                );
+                break;
+            }
+        }
+        self.loop_depth -= 1;
+        if let Some(f) = self.loops.pop()
+            && let Some(outer) = self.loops.last_mut()
+        {
+            // a `return` also leaves the enclosing loops
+            outer.dones.extend(f.dones);
+        }
+        if self.loop_depth == 0 {
+            self.rev.clear();
+        }
+        (env.brk, env.cont) = saved;
     }
 
     fn exec(&mut self, s: &Stmt, env: &mut Env, mode: Mode) {
@@ -3194,6 +4112,14 @@ impl<'c, 'a> ML<'c, 'a> {
                 };
                 if let Some(e) = e {
                     let w = self.vars[&rv].width;
+                    let expanded = match e {
+                        Expr::Pattern(p, pl) => {
+                            let ti = self.var_type(&rv);
+                            self.expand_pattern(p, pl, &ti)
+                        }
+                        _ => None,
+                    };
+                    let e = expanded.as_ref().unwrap_or(e);
                     let v = {
                         let mut en = Some((&mut *env, mode));
                         self.ex(e, w, &mut en)
@@ -3210,7 +4136,98 @@ impl<'c, 'a> ML<'c, 'a> {
                 }
                 env.done = B::C1;
             }
+            Stmt::Break(loc) | Stmt::Continue(loc) => {
+                let kw = if matches!(s, Stmt::Break(_)) {
+                    "break"
+                } else {
+                    "continue"
+                };
+                if self.loops.is_empty() {
+                    self.cx.diags.push(
+                        Diag::error("HDL-E05", *loc, format!("'{kw}' outside a loop"))
+                            .with_objects(vec![kw.to_string()]),
+                    );
+                    return;
+                }
+                if kw == "break" {
+                    env.brk = B::C1;
+                } else {
+                    env.cont = B::C1;
+                }
+            }
+            Stmt::Call(f, args, loc) => {
+                let mut en = Some((&mut *env, mode));
+                self.user_call(f, args, 1, &mut en, loc, true);
+            }
+            Stmt::While(c, body, loc) => {
+                let what = "'while' loop";
+                self.unroll(what, loc, body, env, mode, true, &mut |s, e, _| {
+                    s.loop_test(what, c, e, mode, loc)
+                });
+            }
+            Stmt::DoWhile(body, c, loc) => {
+                let what = "'do-while' loop";
+                self.unroll(what, loc, body, env, mode, true, &mut |s, e, n| {
+                    if n == 0 {
+                        Some(true)
+                    } else {
+                        s.loop_test(what, c, e, mode, loc)
+                    }
+                });
+            }
+            Stmt::Repeat(c, body, loc) => {
+                let what = "'repeat' loop";
+                // the count is evaluated once, before the first pass
+                let count = {
+                    let mut le = Some(LiveEnv {
+                        env: &*env,
+                        mode,
+                        memo: HashMap::new(),
+                    });
+                    self.const_eval_in(c, &mut le)
+                };
+                let Some(count) = count else {
+                    self.cx.diags.push(
+                        Diag::error(
+                            "HDL-E05",
+                            *loc,
+                            "'repeat' loop count depends on a signal: it must be constant",
+                        )
+                        .with_objects(vec!["repeat".to_string()]),
+                    );
+                    return;
+                };
+                self.unroll(what, loc, body, env, mode, false, &mut |_, _, n| {
+                    Some((n as i128) < count)
+                });
+            }
+            Stmt::Forever(body, loc) => {
+                let what = "'forever' loop";
+                self.unroll(what, loc, body, env, mode, true, &mut |s, e, n| {
+                    if n == 0 || (e.brk == B::C0 && e.done == B::C0) {
+                        return Some(true);
+                    }
+                    s.cx.diags.push(
+                        Diag::error(
+                            "HDL-E05",
+                            *loc,
+                            "'forever' loop must leave by 'break' or 'return' on every path (its exit depends on a signal)",
+                        )
+                        .with_objects(vec!["forever".to_string()]),
+                    );
+                    None
+                });
+            }
             Stmt::Assign(blocking, lhs, rhs, loc) => {
+                if let Some(words) = self.memory_words(lhs, rhs) {
+                    // whole-memory assignment: one assignment per word
+                    for (wl, wr) in words {
+                        self.exec(&Stmt::Assign(*blocking, wl, wr, *loc), env, mode);
+                    }
+                    return;
+                }
+                let expanded = self.with_target(lhs, rhs);
+                let rhs = expanded.as_ref().unwrap_or(rhs);
                 let tg = {
                     let mut e = Some((&mut *env, mode));
                     self.targets(lhs, &mut e)
@@ -3233,25 +4250,7 @@ impl<'c, 'a> ML<'c, 'a> {
                     let mut e = Some((&mut *env, mode));
                     self.ex(rhs, w, &mut e)
                 };
-                for (alts, b) in tg.into_iter().zip(v) {
-                    for (var, pos, cond) in alts {
-                        let width = self.vars[&var].width;
-                        let entry = env
-                            .vals
-                            .entry(var.clone())
-                            .or_insert_with(|| vec![BV::Hold; width]);
-                        entry[pos] = match cond {
-                            None => BV::Load(b),
-                            Some(c) => {
-                                let old = entry[pos];
-                                self.merge(c, BV::Load(b), old, loc)
-                            }
-                        };
-                        if *blocking {
-                            env.blocking.insert(var.clone());
-                        }
-                    }
-                }
+                self.write_targets(tg, v, *blocking, env, loc);
             }
             Stmt::If(c, t, e) => {
                 let l = *c.loc();
@@ -3349,36 +4348,29 @@ impl<'c, 'a> ML<'c, 'a> {
                 };
                 let key = self.scoped(var);
                 let saved = self.consts.get(&key).copied();
-                let mut n = 0;
-                loop {
-                    self.consts.insert(key.clone(), (i, 32));
-                    match self.const_eval(cond) {
-                        Some(0) => break,
-                        Some(_) => {}
+                self.unroll("for loop", loc, body, env, mode, false, &mut |s, e, n| {
+                    if n > 0 {
+                        s.consts.insert(key.clone(), (i, 32));
+                        i = s.const_eval(sv)?;
+                    }
+                    s.consts.insert(key.clone(), (i, 32));
+                    let mut le = Some(LiveEnv {
+                        env: e,
+                        mode,
+                        memo: HashMap::new(),
+                    });
+                    match s.const_eval_in(cond, &mut le) {
+                        Some(v) => Some(v != 0),
                         None => {
-                            self.err(
+                            s.err(
                                 "HDL-E05",
                                 loc,
                                 "for loop condition must be constant per iteration",
                             );
-                            break;
+                            None
                         }
                     }
-                    n += 1;
-                    if n > MAX_LOOP {
-                        self.err("HDL-E05", loc, "for loop does not terminate");
-                        break;
-                    }
-                    self.exec_guarded(body, env, mode);
-                    if env.done == B::C1 {
-                        break;
-                    }
-                    self.consts.insert(key.clone(), (i, 32));
-                    match self.const_eval(sv) {
-                        Some(v) => i = v,
-                        None => break,
-                    }
-                }
+                });
                 match saved {
                     Some(v) => {
                         self.consts.insert(key, v);
@@ -3488,6 +4480,8 @@ impl<'c, 'a> ML<'c, 'a> {
         out.blocking.extend(t.blocking);
         out.blocking.extend(e.blocking);
         out.done = self.mux(c, e.done, t.done, l);
+        out.brk = self.mux(c, e.brk, t.brk, l);
+        out.cont = self.mux(c, e.cont, t.cont, l);
     }
 
     fn first_target(s: &Stmt) -> Option<&Expr> {
@@ -3498,8 +4492,17 @@ impl<'c, 'a> ML<'c, 'a> {
                 Self::first_target(t).or_else(|| e.as_deref().and_then(Self::first_target))
             }
             Stmt::Case(_, _, items, _) => items.iter().find_map(|i| Self::first_target(&i.body)),
-            Stmt::For(_, _, _, b, _) => Self::first_target(b),
-            Stmt::Null | Stmt::Decl(_) | Stmt::Return(..) => None,
+            Stmt::For(_, _, _, b, _)
+            | Stmt::While(_, b, _)
+            | Stmt::DoWhile(b, _, _)
+            | Stmt::Repeat(_, b, _)
+            | Stmt::Forever(b, _) => Self::first_target(b),
+            Stmt::Null
+            | Stmt::Decl(_)
+            | Stmt::Return(..)
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
+            | Stmt::Call(..) => None,
         }
     }
 
@@ -4036,7 +5039,15 @@ fn iface_sig_driven(cx: &Ctx, m: &RtlModule, port: &str, sig: &str, depth: usize
             Stmt::Case(_, _, items, _) => items.iter().any(|i| stmt(&i.body, port, sig)),
             Stmt::Assign(_, l, _, _) => is_sig(l, port, sig),
             Stmt::For(a, _, b, c, _) => [a, b, c].iter().any(|x| stmt(x, port, sig)),
-            Stmt::Null | Stmt::Decl(_) | Stmt::Return(..) => false,
+            Stmt::While(_, b, _)
+            | Stmt::DoWhile(b, _, _)
+            | Stmt::Repeat(_, b, _)
+            | Stmt::Forever(b, _) => stmt(b, port, sig),
+            // a task may drive the signal through an output argument
+            Stmt::Call(_, args, _) => args.iter().any(|a| is_sig(a, port, sig)),
+            Stmt::Null | Stmt::Decl(_) | Stmt::Return(..) | Stmt::Break(_) | Stmt::Continue(_) => {
+                false
+            }
         }
     }
     fn child_port<'m>(c: &'m RtlModule, pin: &Option<String>, k: usize) -> Option<&'m VarDecl> {

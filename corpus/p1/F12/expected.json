@@ -1,0 +1,11 @@
+{ "exit_code": 0, "crossings": 1, "findings": [
+  {"rule": "CDC-S01", "objects": ["st_a[7]", "sy[0]"]},
+  {"rule": "NET-I01", "objects": ["st_a[0]"]},
+  {"rule": "NET-I01", "objects": ["st_a[1]"]},
+  {"rule": "NET-I01", "objects": ["st_a[2]"]},
+  {"rule": "NET-I01", "objects": ["st_a[3]"]},
+  {"rule": "NET-I01", "objects": ["st_a[4]"]},
+  {"rule": "NET-I01", "objects": ["st_a[5]"]},
+  {"rule": "NET-I01", "objects": ["st_a[6]"]},
+  {"rule": "RDC-A01", "objects": ["rst_n", "clk_a"], "loc": "t.sv:12:3"}
+] }

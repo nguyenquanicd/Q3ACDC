@@ -34,9 +34,32 @@ pub enum Expr {
     Member(Box<Expr>, String, Loc),
     /// SV size cast `N'(e)`: (width, expression).
     Cast(Box<Expr>, Box<Expr>, Loc),
-    /// SV assignment pattern `'{a, b, ...}` (positional items) or
-    /// `'{default: x}` (the default value).
-    Pattern(Vec<Expr>, Option<Box<Expr>>, Loc),
+    /// SV assignment pattern `'{...}` (IEEE 1800-2017 §10.9).
+    Pattern(Box<Pattern>, Loc),
+}
+
+/// The key of one assignment pattern item.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PatKey {
+    /// Positional item `'{a, b}`.
+    Pos,
+    /// `default: x`.
+    Default,
+    /// A bare name: a struct member, a type name or a constant index
+    /// (resolved against the target during lowering).
+    Name(String),
+    /// An index key `3: x` (a constant expression).
+    Index(Expr),
+    /// A built-in type key `int: x`, `logic [3:0]: x`.
+    Type(TypeSpec),
+}
+
+/// An assignment pattern: keyed or positional items; `repl` is the count
+/// of a replicated pattern `'{N{a, b}}` (its items are positional).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pattern {
+    pub items: Vec<(PatKey, Expr)>,
+    pub repl: Option<Expr>,
 }
 
 /// A SystemVerilog data type (packed only).
@@ -76,7 +99,7 @@ impl Expr {
             | Expr::Str(_, loc)
             | Expr::Member(_, _, loc)
             | Expr::Cast(_, _, loc)
-            | Expr::Pattern(_, _, loc) => loc,
+            | Expr::Pattern(_, loc) => loc,
         }
     }
     /// Root identifier of an lvalue-like expression.
@@ -173,6 +196,18 @@ pub enum Stmt {
     Decl(Box<VarDecl>),
     /// `return [expr];` inside a function.
     Return(Option<Expr>, Loc),
+    /// `while (cond) body`
+    While(Expr, Box<Stmt>, Loc),
+    /// `do body while (cond);`
+    DoWhile(Box<Stmt>, Expr, Loc),
+    /// `repeat (count) body`
+    Repeat(Expr, Box<Stmt>, Loc),
+    /// `forever body`
+    Forever(Box<Stmt>, Loc),
+    Break(Loc),
+    Continue(Loc),
+    /// Task or void function call as a statement: `t(a, b);`.
+    Call(String, Vec<Expr>, Loc),
     /// Statements with no hardware meaning ($display, delays, ...).
     Null,
 }
@@ -199,10 +234,16 @@ pub struct Inst {
 #[derive(Clone, Debug)]
 pub struct Function {
     pub name: String,
+    /// A `task`: no result; called as a statement.
+    pub is_task: bool,
+    /// The body contains timing control (`#`, `@`, `wait`): simulation only.
+    pub timing: bool,
     pub range: Option<(Expr, Expr)>,
     /// SV return type (`int unsigned`, a typedef name, ...); when set it gives the width.
     pub ty: Option<TypeSpec>,
-    pub inputs: Vec<VarDecl>,
+    /// Arguments in order; `dir` is the direction (`ref` is `Inout`), `init`
+    /// the default value.
+    pub args: Vec<VarDecl>,
     pub locals: Vec<VarDecl>,
     pub body: Stmt,
     pub loc: Loc,
