@@ -3944,7 +3944,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "q3acdc-app"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "q3acdc-base",
  "q3acdc-cdc",
@@ -3961,11 +3961,11 @@ dependencies = [
 
 [[package]]
 name = "q3acdc-base"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "q3acdc-cdc"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "q3acdc-base",
  "q3acdc-domain",
@@ -3977,11 +3977,11 @@ dependencies = [
 
 [[package]]
 name = "q3acdc-check"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "q3acdc-domain"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "q3acdc-base",
  "q3acdc-sdc",
@@ -3991,7 +3991,7 @@ dependencies = [
 
 [[package]]
 name = "q3acdc-gui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "gpui",
  "q3acdc-app",
@@ -4000,7 +4000,7 @@ dependencies = [
 
 [[package]]
 name = "q3acdc-hdl"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "q3acdc-netlist",
  "q3acdc-text",
@@ -4008,7 +4008,7 @@ dependencies = [
 
 [[package]]
 name = "q3acdc-mc"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "q3acdc-base",
  "q3acdc-check",
@@ -4019,7 +4019,7 @@ dependencies = [
 
 [[package]]
 name = "q3acdc-netlist"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "q3acdc-base",
  "q3acdc-text",
@@ -4027,7 +4027,7 @@ dependencies = [
 
 [[package]]
 name = "q3acdc-report"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "q3acdc-base",
  "q3acdc-cdc",
@@ -4039,18 +4039,18 @@ dependencies = [
 
 [[package]]
 name = "q3acdc-sat"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "q3acdc-sdc"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "q3acdc-text",
 ]
 
 [[package]]
 name = "q3acdc-sir"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "q3acdc-base",
  "q3acdc-netlist",
@@ -4060,11 +4060,11 @@ dependencies = [
 
 [[package]]
 name = "q3acdc-text"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "q3acdc-view"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "q3acdc-text",
 ]

@@ -1453,6 +1453,7 @@ impl<'a> Interp<'a> {
             ));
         }
         let objs = self.objects(&pos, ObjKind::Port, line)?;
+        self.no_target("q3_cdc_output_domain", &pos, objs.len(), line);
         for obj in objs {
             if obj.kind != ObjKind::Port {
                 return Err(Diag::error(
@@ -1514,6 +1515,7 @@ impl<'a> Interp<'a> {
         let delay = self.num(&pos[0], "set_output_delay", line)?;
         let delay_ps = (delay * self.time_unit_ps).round() as i64;
         let objs = self.objects(&pos[1..], ObjKind::Port, line)?;
+        self.no_target("set_output_delay", &pos[1..], objs.len(), line);
         for obj in objs {
             if obj.kind != ObjKind::Port {
                 continue;

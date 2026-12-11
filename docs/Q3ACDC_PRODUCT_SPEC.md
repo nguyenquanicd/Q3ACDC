@@ -3,9 +3,9 @@
 | Field | Value |
 |---|---|
 | Document | `docs/Q3ACDC_PRODUCT_SPEC.md` |
-| Product | Q3ACDC 0.3.0: clock domain crossing (CDC) and reset domain crossing (RDC) checker |
+| Product | Q3ACDC 0.4.0: clock domain crossing (CDC) and reset domain crossing (RDC) checker |
 | Author | VLSI Technology (VLSIT) |
-| Date | 2026-12-11 (updated for the fixes to the 2026-12-10 issue report) |
+| Date | 2026-12-12 (release 0.4.0) |
 | Status | Describes the implementation as built at the end of roadmap P4 (all milestones complete) |
 | Related | `README.md` (user overview), `docs/Q3ACDC_SPEC_P0.md` (P0 requirements), `docs/Q3ACDC_BRAINSTORM.md` (design rationale), `docs/P1_P3_RESULTS.md` (measurements) |
 
@@ -370,7 +370,9 @@ Verification constructs (`assert`, `property`, `specify`…) are skipped. Simula
 
 **Tcl subset:**
 - words in braces, quotes, `$var` and `[cmd]`, with backslash escapes;
-- `set`, `unset`, `expr` (with `!`, `&&`, `||`), `if`, `foreach`, `list`, `concat`, `llength`, `lindex`;
+- `set`, `unset`, `expr` (with `!`, `&&`, `||`), `if`, `foreach` (several variables), `for`, `while`, `break`, `continue`, `switch` (`-exact`, `-glob`, fall-through), `catch`, `eval`;
+- `list`, `concat`, `llength`, `lindex`, `lrange`, `lappend`, `lsort`, `lsearch`, `join`, `split`, `incr`, `append`, `format`, `string` (match, equal, compare, map, length, range, index, first, last, case, trim, repeat, is, reverse, cat), arrays (`$a(key)`, `array set/get/names/exists/size/unset`);
+- `regexp`/`regsub` on a std-only subset: literals, `.`, classes, `\d \w \s`, anchors, groups, alternation and bounded repetition (lazy forms too); no back references or look-around. Matching steps count against the command budget;
 - `proc name {params} {body}` with default values `{p default}` and a last `args` parameter; each call has its own variable frame, and `return ?value?` ends it. Errors inside a proc body are located in the file and line that define them;
 - `upvar ?level? other local …` (`#N` absolute, `N` frames up, default 1), `global name …`, `$::name`, `info exists`, `info procs`, `info commands`;
 - `error message` raises a Tcl error reported as `SDC-E03` with the message, at the `error` command. Like every Tcl error (`SDC-E01`), it stops the current file, as `source` would; later files still run. Variables and procs carry over between files;
@@ -378,21 +380,37 @@ Verification constructs (`assert`, `property`, `specify`…) are skipped. Simula
 - `return` at file level ends the file quietly;
 - nesting (braces, `[cmd]` and proc calls together) is limited to 200, and one run evaluates at most 20,000,000 commands; beyond either limit the file stops with `SDC-E01`.
 
-**Object queries.** `get_ports/pins/nets/cells` go through the `ObjectDb` trait, which the S-IR implements; `get_clocks` matches defined clocks. Results are sorted and de-duplicated. A pattern that matches nothing gives `SDC-W01`.
+**Object queries.** `get_ports/pins/nets/cells` go through the `ObjectDb` trait, which the S-IR implements; `get_clocks` matches defined clocks. Results are sorted and de-duplicated. In object names `*` and `?` are the only wildcards and brackets are literal: `d[0]` is bit 0 of bus `d` (never a scalar `d0`), `d[*]` every bit, and `d[hi:lo]` a range of bits; `\[` still escapes. A pattern that matches nothing gives `SDC-W01`, and a constraint command whose objects all match nothing has no effect and gives `SDC-E04` (strict) or `SDC-W05` (lenient).
+
+**Collections.** `-filter` (attributes `name`, `full_name`, `direction`, `is_clock`, `ref_name`, `is_hierarchical`, `is_sequential`, `is_clock_pin`, `period`, `is_generated`, `object_class`, with `== != =~ !~ < <= > >= && || !`), `-of_objects`, `all_inputs`, `all_outputs` (`-clock`), `all_clocks`, `all_registers` (`-clock`, `-edge_triggered`), `foreach_in_collection`, `add_to_collection`, `remove_from_collection`, `filter_collection`, `get_object_name`, `sizeof_collection`, `get_attribute`. A collection is the list of encoded objects, in the order of the queries that built it.
 
 **Commands with CDC meaning:**
 
 | Command | Effect |
 |---|---|
-| `create_clock -period -name -waveform -add` | Primary clock. The period is stored in picoseconds, with input assumed in ns |
+| `create_clock -period -name -waveform -add` | Primary clock. The period is stored in picoseconds, in the unit of `set_units -time` (ns by default) |
 | `create_generated_clock -source -master_clock -divide_by -multiply_by -invert -combinational -add` | Derived clock, with an integer ratio |
 | `set_clock_groups -asynchronous \| -logically_exclusive \| -physically_exclusive` | Clock relations |
-| `set_case_analysis` | Constants for mode selection |
+| `set_case_analysis` | Constants for mode selection; `rising`/`falling` are read as 1/0 (`SDC-I02`) |
 | `set_input_delay -clock` | Domain of an input port |
+| `set_output_delay -clock`, `q3_cdc_output_domain` | Domain of an output port. A declared output port is a crossing destination: a source asynchronous to its clocks is `CDC-U01`. When at least one output is declared, an undeclared output driven from a clock domain gets `INP-W03` |
+| `set_false_path`, `set_max_delay [-datapath_only]`, `set_min_delay`, `set_multicycle_path` | Timing exceptions (`-from/-to/-through`). A clock-to-clock false path declares the clocks asynchronous (`SDC-V07` if in one direction only). Exceptions never make a crossing safe; they are validated against the crossings (below) |
 | `q3_cdc_static`, `q3_cdc_input_domain`, `q3_cdc_sync_cell`, `q3_cdc_min_sync_stages`, `q3_cdc_waive` | CDC constraints and waivers |
 | `q3_cdc_fifo -memory <glob>` | Declares an asynchronous FIFO memory (matched against the register name). A pattern that matches no cross-domain memory read gives SDC-W01 |
 
-Timing exceptions and physical commands (`set_false_path`, `set_multicycle_path`, delays, loads…) are accepted and reported with `SDC-I01` ("no effect on CDC"). An unknown command is an error in strict mode (`SDC-E02`) and a warning in lenient mode (`SDC-W03`).
+Physical commands (loads, transitions, latency…) are accepted and reported with `SDC-I01` ("no effect on CDC").
+
+**Constraint validation** runs when the SDC has at least one timing exception or asynchronous clock group. Paths run from a flop, latch, sync cell or input port through combinational logic to a data/enable/reset pin or a declared output port; matching uses per-net clock sets and staged closures, never path enumeration.
+
+| Rule | Severity | Finding |
+|---|---|---|
+| `SDC-V01` | warning | Asynchronous crossing between SDC clocks not covered by a setup false path, a `-datapath_only` max delay or an asynchronous clock group |
+| `SDC-V02` | warning | False path or setup multicycle path on a path whose clocks are the same or synchronous (not a crossing) |
+| `SDC-V03` | error | Timing exception from a synchronizer stage to the next stage or to its loads |
+| `SDC-V04` | warning | Gray bus, FIFO pointer or multi-bit data-hold bus with a bit not covered by an effective `-datapath_only` max delay |
+| `SDC-V05` | warning | Setup multicycle on a data-hold crossing larger than the qualifier's synchronizer latency: STA would accept a data path longer than the data is held |
+| `SDC-V06` | info | Exception that matches no path |
+| `SDC-V07` | info | Clock-to-clock false path in one direction only | An unknown command is an error in strict mode (`SDC-E02`) and a warning in lenient mode (`SDC-W03`).
 
 ---
 
@@ -794,14 +812,15 @@ The top-level keys, in order:
 
 ### 12.4 Rule catalog
 
-There are 110 rules in 12 families, listed by `q3acdc rules`. A test checks that every emitted rule is in the catalog with the same severity.
+There are 121 rules in 12 families, listed by `q3acdc rules`. A test checks that every emitted rule is in the catalog with the same severity.
 
 | Family | Count | Family | Count |
 |---|---|---|---|
 | CDC | 19 | NET | 11 |
-| ACC | 30 | SDC | 8 |
+| ACC | 30 | SDC | 18 |
 | HDL | 17 | CLK | 7 |
-| RDC | 5 | LIB, INP | 4 each |
+| RDC | 5 | INP | 5 |
+| LIB | 4 | | |
 | CON, MODEL | 2 each | RST | 1 |
 
 ### 12.5 Waivers
@@ -860,8 +879,8 @@ q3_cdc_waive -rule <glob> [-from <glob>] [-to <glob>] [-objects <glob>] -reason 
 
 | Method | Scope |
 |---|---|
-| Unit tests | 155 tests in 43 suites, all passing |
-| Regression corpus | 87 cases (P0 C01–C36, P1 A/F/H/K/M/R/S/V/W/X), 102 manifests, each with expected findings, exit code and counts |
+| Unit tests | 182 tests in 43 suites, all passing |
+| Regression corpus | 100 cases (P0 C01–C36, P1 A/E/F/H/K/M/O/R/S/V/W/X), 159 manifests, each with expected findings, exit code and counts |
 | Thread determinism | The JSON report of every case is compared at 1 and 4 threads |
 | Slow oracle | A path-enumerating crossing oracle written from the definition must equal the engine on every corpus case and on 40 random netlists; taint, RDC and templates are checked too |
 | Mutants | Seeded synchronizer faults (one stage, logic before, logic between, inverter between, middle fanout, multiple sources, bypass) must each be caught: 28 of 28 |
@@ -1000,7 +1019,7 @@ Independent DRAT certification is a strong argument here: a "proven" verdict doe
 | RTL | Not supported: unpacked structs and unpacked typedefs, unions, struct-typed parameters, overriding a parameter array from an instance, functions returning arrays, default values of array arguments, named argument binding `.a(x)`, multi-dimensional instance arrays, member select on words of struct-typed memories, tasks with timing control in synthesizable code, `defparam`, `class`, `fork`, loops with a signal-dependent condition, `case inside`, interface arrays, virtual interfaces, and system functions other than `$signed`, `$unsigned`, `$clog2` and `$bits`. x/z literals lower to 0. Loops are capped at 65,536 iterations |
 | Netlist | Integer parameters only; no positional connections; no operators in `assign`; up to 100 errors per file |
 | Liberty | Bus, bundle and statetable cells, and clock gates without pin roles, are black boxes |
-| SDC | Timing exceptions have no CDC effect; a `proc` cannot redefine a built-in command (`SDC-W04`); no `catch`, `while` or arrays; periods assumed in ns; `set_case_analysis` takes 0/1 only |
+| SDC | Timing exceptions never make a crossing safe; `-rise`/`-fall` and `-start`/`-end` do not change path matching; no `set_bus_skew`; a `proc` cannot redefine a built-in command (`SDC-W04`); `expr` substitutes before tokenizing (use `string equal` for strings); `regexp` has no back references or look-around; pins of RTL module instances are not query objects; no synchronizer scheme makes a crossing into an output port safe |
 | Domains | Inferred clocks are asynchronous to everything. Identical clock sets (for example both sides of one clock mux) count as one domain. Reset domains are reported for information |
 | CDC search bounds | Chain walk max(min, 2) + 6 stages; hold-control walk 6 flops and 64 buffers; reset synchronizer search 16 stages |
 | Glitch check | Single source only; cone ≤ 4000 cells; 20,000 conflicts; Unknown keeps the warning |

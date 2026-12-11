@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.4.0 — 2026-12-12
+
+SDC for real sign-off flows (`docs/IMPROVEMENT_PLAN_0.4.md`, phases A–C) and the fixes for the 0.3.0 issue report.
+
+### Timing exceptions and constraint validation (phase A)
+- `set_false_path`, `set_max_delay` (`-datapath_only`), `set_min_delay` and `set_multicycle_path` with `-from`/`-to`/`-through` are parsed and stored. They never make a crossing safe.
+- A clock-to-clock false path declares the clocks asynchronous; in one direction only it adds SDC-V07.
+- Constraint validation (when the SDC has an exception or an asynchronous clock group): SDC-V01 unconstrained asynchronous crossing, SDC-V02 exception on a synchronous path, SDC-V03 exception inside a synchronizer (error), SDC-V04 Gray/FIFO/data-hold bus without `-datapath_only` max delay, SDC-V05 multicycle longer than the qualifier latency, SDC-V06 exception matching no path. Corpus E01–E08.
+
+### Production SDC and Tcl (phase B; issue B2 of the 0.3.0 report)
+- Collections: `all_inputs`, `all_outputs`, `all_clocks`, `all_registers`, `foreach_in_collection`, `add_to_collection`, `remove_from_collection`, `filter_collection`, `get_object_name`, `sizeof_collection`, `get_attribute`; `get_* -filter` and `-of_objects`.
+- Tcl: `for`, `while`, `break`, `continue`, `incr`, `append`, `lappend`, `lsort`, `lsearch`, `lrange`, `join`, `split`, `format`, `string`, `regexp`/`regsub` (subset), `catch`, arrays, `switch`, `eval`.
+- `set_units -time`; `set_case_analysis rising|falling` read as 1/0 (SDC-I02). Corpus S02.
+
+### Output port domains (phase C)
+- `set_output_delay -clock` and the new `q3_cdc_output_domain` give output ports a domain; a source asynchronous to it is CDC-U01. INP-W03 flags undeclared outputs driven from a clock domain once any output is declared. Block models and the Accellera export carry output domains. Corpus O01–O03.
+
+### Object names (issue B1 of the 0.3.0 report)
+- In SDC object queries, waivers and `q3_cdc_fifo`, brackets are literal: `d[0]` is bit 0 of `d` (never the scalar `d0`), `d[*]` every bit, `d[3:0]` a range. Tcl `string match` keeps character classes.
+- A constraint command whose objects match nothing is SDC-E04 (strict) or SDC-W05 (lenient). Corpus S03.
+
+### Other
+- 121 rules; 182 tests; 100 corpus cases (159 manifests). Existing results and the 1M/2M benchmark reports are unchanged; no measurable run-time change.
+
 ## 0.3.0 — 2026-12-11
 
 RTL front end, the four phases of `docs/FRONTEND_IMPROVEMENT_PLAN.md` (corpus cases F12–F16):

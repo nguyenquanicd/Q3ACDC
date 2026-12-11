@@ -14,7 +14,7 @@ It reads RTL or gate-level netlists together with SDC constraints, and it keeps 
 
 | | |
 |---|---|
-| **Product** | Q3ACDC, version 0.3.0 |
+| **Product** | Q3ACDC, version 0.4.0 |
 | **Author** | **VLSI Technology (VLSIT)** |
 | **Repository** | `github.com/nguyenquanicd/Q3ACDC` (private) |
 | **License** | Proprietary (`LicenseRef-Q3ACDC-Proprietary`). © VLSIT. All rights reserved. |
@@ -59,14 +59,15 @@ It reads RTL or gate-level netlists together with SDC constraints, and it keeps 
 - **SDC:** a Tcl-subset interpreter covering:
   - `create_clock` and `create_generated_clock`;
   - `set_clock_groups` and `set_case_analysis`;
-  - `set_input_delay`;
-  - the `get_*` object queries;
-  - Tcl `proc` (default and `args` parameters, `return`), `upvar`, `global`, `info exists` and `error`.
+  - `set_input_delay` and `set_output_delay` (port domains), `set_units`;
+  - timing exceptions `set_false_path`, `set_max_delay` (`-datapath_only`), `set_min_delay` and `set_multicycle_path`, with `-from`/`-to`/`-through`. They never make a crossing safe: a clock-to-clock false path declares the clocks asynchronous, and the exceptions are compared with the crossings found (constraint validation, `SDC-V01`–`V07`);
+  - the `get_*` object queries with `-filter` and `-of_objects`, and the collection commands `all_inputs`, `all_outputs`, `all_clocks`, `all_registers`, `foreach_in_collection`, `add_to_collection`, `remove_from_collection`, `filter_collection`, `get_object_name`, `sizeof_collection`. In object names, brackets are literal (`d[0]` is bit 0 of `d`, `d[*]` every bit, `d[3:0]` a range), and `*` and `?` are the wildcards;
+  - Tcl: `proc`, `upvar`, `global`, `info`, `error`, `for`, `while`, `foreach`, `break`, `continue`, `incr`, `append`, `lappend`, `lsort`, `lsearch`, `lrange`, `join`, `split`, `format`, `string`, `regexp`/`regsub` (a documented subset), `catch`, arrays and `switch`.
 
-  Timing exceptions are accepted and reported as having no CDC effect.
+  A constraint command whose objects match nothing is reported (`SDC-E04` in strict mode, `SDC-W05` in lenient mode).
 - **CDC constraints and waivers:**
   - `q3_cdc_static` for quasi-static signals;
-  - `q3_cdc_input_domain`;
+  - `q3_cdc_input_domain` and `q3_cdc_output_domain`;
   - `q3_cdc_sync_cell` for library synchronizers;
   - `q3_cdc_fifo -memory <glob>` to declare an asynchronous FIFO memory;
   - `q3_cdc_min_sync_stages`;
@@ -74,7 +75,7 @@ It reads RTL or gate-level netlists together with SDC constraints, and it keeps 
 - **Third-party IP:** Accellera CDC/RDC 1.0 abstractions, consumed and produced.
 - **Hierarchical flow:** block models (`*.q3model`) let a parent design reuse an analysed block's interface logic.
 
-### Checks (110 rules in 12 families)
+### Checks (121 rules in 12 families)
 - **Crossing discovery:** a domain lattice gives every flop its clocks, with generated clocks, clock muxes, clock gates and case analysis taken into account. A fast bitset pass then keeps only destinations that a foreign domain can reach.
 - **Synchronizer recognition:** synchronizer schemes are written as tree patterns in a small rule language (`schemes.q3rules`) and compiled into a deterministic tree automaton. The built-in schemes are:
   - N-flop chains;
@@ -208,13 +209,13 @@ Milestones come from the roadmap in [docs/Q3ACDC_BRAINSTORM.md](docs/Q3ACDC_BRAI
 | 2M cells | peak memory 233 MB |
 | S-IR size | 74.8 bytes per cell at 1M, 76.8 at 10M (target ≤ 100) |
 | Determinism | Reports byte-identical with 1, 4 and 8 threads, and between Windows and Linux |
-| Tests | 155 tests in 43 suites, all passing; `cargo fmt` and `clippy -D warnings` clean |
-| Corpus | 87 cases (102 manifests) with expected results: P0 C01–C36 and P1 (51 cases, including Accellera A01–A03 and the regression cases for the 2026-12-10 issue report) |
+| Tests | 182 tests in 43 suites, all passing; `cargo fmt` and `clippy -D warnings` clean |
+| Corpus | 100 cases (159 manifests) with expected results: P0 C01–C36 and P1 (64 cases, including Accellera A01–A03 and the regression cases for the 2026-12-10 and 0.3.0 issue reports) |
 | Robustness | 28 of 28 seeded synchronizer mutants caught; metamorphic invariance under renaming and reordering; byte-level fuzzing of every corpus input |
 | Oracle | A slow, path-enumerating crossing oracle written from the definition agrees with the engine on every corpus case and on random netlists |
 | CI | GitHub Actions: lint, tests on Windows x86-64, Linux x86-64 and Linux arm64, a static musl build, and a cross-platform report comparison |
 
-**Known gaps in the SystemVerilog front end:** unpacked structs and unpacked typedefs, unions, struct-typed parameters, functions returning arrays, named argument binding `.a(x)`, tasks with timing control in synthesizable code, loops whose condition depends on a signal, `$size`/`$dimensions`, interface arrays and virtual interfaces are not supported. Timing exceptions in SDC (`set_false_path` and similar) are accepted but have no effect on CDC.
+**Known gaps in the SystemVerilog front end:** unpacked structs and unpacked typedefs, unions, struct-typed parameters, functions returning arrays, named argument binding `.a(x)`, tasks with timing control in synthesizable code, loops whose condition depends on a signal, `$size`/`$dimensions`, interface arrays and virtual interfaces are not supported.
 
 **Open items, both optional:**
 - **Publicly trusted signing.** Binaries are signed with a self-signed certificate. A certificate from a CA would make the signature trusted on other machines.
@@ -381,8 +382,8 @@ RDC-A01  warning  ...  asynchronous reset 'rst_n' is deasserted asynchronously t
 | `ACC` | 30 | Accellera CDC 1.0 abstractions and IP integration |
 | `HDL` | 17 | RTL front end |
 | `NET` / `LIB` | 11 / 4 | Netlist and Liberty input, multi-drivers, loops |
-| `SDC` / `CON` | 8 / 2 | Constraints and waivers |
-| `INP` / `MODEL` | 4 / 2 | Manifest, files, block models |
+| `SDC` / `CON` | 18 / 2 | Constraints, constraint validation and waivers |
+| `INP` / `MODEL` | 5 / 2 | Manifest, files, port domains, block models |
 
 ---
 
