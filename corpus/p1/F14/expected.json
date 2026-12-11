@@ -1,0 +1,6 @@
+{ "exit_code": 0, "crossings": 1, "findings": [
+  {"rule": "CDC-S01", "objects": ["q_a", "sy[0]"]},
+  {"rule": "HDL-W10", "objects": ["initial"], "loc": "t.sv:37:3"},
+  {"rule": "HDL-W10", "objects": ["wait_a"], "loc": "t.sv:20:3"},
+  {"rule": "RDC-A01", "objects": ["rst_n", "clk_a"], "loc": "t.sv:31:3"}
+] }

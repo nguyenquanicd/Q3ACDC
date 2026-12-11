@@ -1145,15 +1145,9 @@ impl Parser {
                 let (label, items) = self.gen_block(attrs)?;
                 Ok(vec![Item::GenBlock { label, items }])
             }
-            "function" => self.function_item().map(|f| vec![Item::Function(f)]),
-            "task" => {
-                self.unsupported::<()>("task").ok();
-                while !matches!(self.tok(), Tok::Eof) && !self.is_kw("endtask") {
-                    self.bump();
-                }
-                self.eat_kw("endtask");
-                Err(Fail)
-            }
+            "function" | "task" => self
+                .function_item(kw == "task")
+                .map(|f| vec![Item::Function(f)]),
             "defparam" => self.unsupported("defparam"),
             "case" => self.gen_case(attrs).map(|i| vec![i]),
             "specify" => {
@@ -1467,10 +1461,12 @@ impl Parser {
     /// A function declaration. Syntax errors in it are kept in the function
     /// (`errors`) instead of the parse diagnostics: they are reported only if
     /// synthesizable code calls the function (F10).
-    fn function_item(&mut self) -> R<Function> {
+    fn function_item(&mut self, is_task: bool) -> R<Function> {
         let d0 = self.diags.len();
+        let p0 = self.p;
         self.func_name = None;
-        let r = self.function();
+        let end_kw = if is_task { "endtask" } else { "endfunction" };
+        let r = self.function(is_task);
         let mut errors = Vec::new();
         let mut keep = Vec::new();
         for d in self.diags.drain(d0..) {
@@ -1481,9 +1477,17 @@ impl Parser {
             }
         }
         self.diags.extend(keep);
+        // timing control in the body (`#`, `@`, `wait`): simulation only
+        let timing = |t: &[Token]| {
+            t.iter().any(|t| {
+                matches!(&t.tok, Tok::Op("#" | "@"))
+                    || matches!(&t.tok, Tok::Ident(s) if s == "wait")
+            })
+        };
         match r {
             Ok(mut f) => {
                 f.errors = errors;
+                f.timing = timing(&self.t[p0..self.p]);
                 Ok(f)
             }
             Err(Fail) => {
@@ -1491,22 +1495,24 @@ impl Parser {
                     self.diags.extend(errors);
                     return Err(Fail);
                 };
-                while !matches!(self.tok(), Tok::Eof) && !self.is_kw("endfunction") {
+                while !matches!(self.tok(), Tok::Eof) && !self.is_kw(end_kw) {
                     if self.is_kw("endmodule") || self.is_kw("endpackage") {
                         self.diags.extend(errors);
                         return Err(Fail);
                     }
                     self.bump();
                 }
-                self.eat_kw("endfunction");
+                self.eat_kw(end_kw);
                 if self.eat_op(":") {
                     let _ = self.ident();
                 }
                 Ok(Function {
                     name,
+                    is_task,
+                    timing: timing(&self.t[p0..self.p]),
                     range: None,
                     ty: None,
-                    inputs: Vec::new(),
+                    args: Vec::new(),
                     locals: Vec::new(),
                     body: Stmt::Null,
                     loc,
@@ -1537,14 +1543,15 @@ impl Parser {
         }
     }
 
-    fn function(&mut self) -> R<Function> {
+    fn function(&mut self, is_task: bool) -> R<Function> {
         let loc = self.loc();
-        self.expect_kw("function")?;
+        let end_kw = if is_task { "endtask" } else { "endfunction" };
+        self.expect_kw(if is_task { "task" } else { "function" })?;
         let _ = self.eat_kw("automatic") || self.eat_kw("static");
         let mut range = None;
         let mut ty = None;
         let mut uses_string = false;
-        if self.eat_kw("void") {
+        if is_task || self.eat_kw("void") {
         } else if self.is_kw("logic")
             || self.is_kw("reg")
             || self.is_kw("bit")
@@ -1574,21 +1581,30 @@ impl Parser {
         }
         let name = self.ident()?;
         self.func_name = Some((name.clone(), loc));
-        let mut inputs = Vec::new();
+        let mut args = Vec::new();
         let mut locals = Vec::new();
         if self.eat_op("(") {
             if !self.is_op(")") {
                 let mut r: Option<(Expr, Expr)> = None;
                 let mut t: Option<TypeSpec> = None;
                 let mut signed = false;
+                let mut dir = Dir::Input;
                 loop {
                     let l = self.loc();
                     let mut given = false;
-                    if self.is_kw("output") || self.is_kw("inout") || self.is_kw("ref") {
-                        return self.unsupported("function argument other than 'input'");
-                    }
-                    let _ = self.eat_kw("const");
-                    if self.eat_kw("input") {
+                    // `const ref` cannot be written: an input
+                    let is_const = self.eat_kw("const");
+                    let d = match self.tok() {
+                        Tok::Ident(s) if s == "input" => Some(Dir::Input),
+                        Tok::Ident(s) if s == "output" => Some(Dir::Output),
+                        Tok::Ident(s) if s == "inout" || s == "ref" => {
+                            Some(if is_const { Dir::Input } else { Dir::Inout })
+                        }
+                        _ => None,
+                    };
+                    if let Some(d) = d {
+                        self.bump();
+                        dir = d;
                         given = true;
                         r = None;
                         t = None;
@@ -1634,18 +1650,20 @@ impl Parser {
                     if self.is_op("[") {
                         return self.unsupported("unpacked array function argument");
                     }
-                    if self.eat_op("=") {
-                        // default argument value
-                        self.expr()?;
-                    }
-                    inputs.push(VarDecl {
+                    // default argument value
+                    let init = if self.eat_op("=") {
+                        Some(self.expr()?)
+                    } else {
+                        None
+                    };
+                    args.push(VarDecl {
                         name: n,
                         kind: VarKind::Reg,
-                        dir: Some(Dir::Input),
+                        dir: Some(dir),
                         signed,
                         range: r.clone(),
                         array: None,
-                        init: None,
+                        init,
                         ty: t.clone(),
                         loc: l,
                     });
@@ -1659,20 +1677,20 @@ impl Parser {
         self.expect_op(";")?;
         let mut body = Vec::new();
         loop {
-            if self.eat_kw("endfunction") {
+            if self.eat_kw(end_kw) {
                 break;
             }
             if matches!(self.tok(), Tok::Eof) {
-                return self.error("expected 'endfunction'");
+                return self.error(format!("expected '{end_kw}'"));
             }
             let start = self.p;
-            if self.is_kw("input") {
+            if self.is_kw("input") || self.is_kw("output") || self.is_kw("inout") {
                 // Verilog-style argument declaration
                 let dir = self.direction();
                 let kind = self.var_kind().unwrap_or(VarKind::Reg);
                 let mut sink = Vec::new();
                 match self.decl_list(kind, dir, &mut sink) {
-                    Ok(v) => inputs.extend(v.into_iter().filter_map(|it| match it {
+                    Ok(v) => args.extend(v.into_iter().filter_map(|it| match it {
                         Item::Var(v) => Some(v),
                         _ => None,
                     })),
@@ -1707,9 +1725,11 @@ impl Parser {
         }
         Ok(Function {
             name,
+            is_task,
+            timing: false,
             range,
             ty,
-            inputs,
+            args,
             locals,
             body: Stmt::Block(None, body),
             loc,
@@ -2095,8 +2115,63 @@ impl Parser {
                 self.expect_op(";")?;
                 Ok(Stmt::Return(Some(e), loc))
             }
-            "while" | "repeat" | "forever" | "fork" | "wait" | "disable" | "break" | "continue" => {
-                self.unsupported(&format!("'{kw}' statement"))
+            "while" | "repeat" => {
+                self.bump();
+                self.expect_op("(")?;
+                let c = self.expr()?;
+                self.expect_op(")")?;
+                let body = Box::new(self.stmt()?);
+                Ok(if kw == "while" {
+                    Stmt::While(c, body, loc)
+                } else {
+                    Stmt::Repeat(c, body, loc)
+                })
+            }
+            "do" => {
+                self.bump();
+                let body = Box::new(self.stmt()?);
+                self.expect_kw("while")?;
+                self.expect_op("(")?;
+                let c = self.expr()?;
+                self.expect_op(")")?;
+                self.expect_op(";")?;
+                Ok(Stmt::DoWhile(body, c, loc))
+            }
+            "forever" => {
+                self.bump();
+                Ok(Stmt::Forever(Box::new(self.stmt()?), loc))
+            }
+            "break" | "continue" => {
+                self.bump();
+                self.expect_op(";")?;
+                Ok(if kw == "break" {
+                    Stmt::Break(loc)
+                } else {
+                    Stmt::Continue(loc)
+                })
+            }
+            "void" if matches!(self.tok_at(1), Tok::Op("'")) => {
+                // void'(f(x));
+                self.bump();
+                self.bump();
+                self.expect_op("(")?;
+                let e = self.expr()?;
+                self.expect_op(")")?;
+                self.expect_op(";")?;
+                match e {
+                    Expr::Call(n, a, _) => Ok(Stmt::Call(n, a, loc)),
+                    _ => Ok(Stmt::Null),
+                }
+            }
+            "fork" | "wait" | "disable" => self.unsupported(&format!("'{kw}' statement")),
+            _ if !is_keyword(&kw) && self.at_call_stmt() => {
+                let e = self.primary()?;
+                self.expect_op(";")?;
+                match e {
+                    Expr::Call(n, a, _) => Ok(Stmt::Call(n, a, loc)),
+                    Expr::Id(n, _) => Ok(Stmt::Call(n, Vec::new(), loc)),
+                    _ => self.error("expected a task call"),
+                }
             }
             _ => self.assign_stmt(),
         }
@@ -2449,27 +2524,9 @@ impl Parser {
                 self.postfix(Expr::Concat(v, l))
             }
             Tok::Op("'") if matches!(self.tok_at(1), Tok::Op("{")) => {
-                // assignment pattern '{a, b, ...} / '{default: x}
                 self.bump();
                 self.bump();
-                if self.eat_kw("default") {
-                    self.expect_op(":")?;
-                    let d = self.expr()?;
-                    self.expect_op("}")?;
-                    return Ok(Expr::Pattern(Vec::new(), Some(Box::new(d)), l));
-                }
-                let mut v = Vec::new();
-                loop {
-                    v.push(self.expr()?);
-                    if self.is_op(":") || self.is_op("{") {
-                        return self.unsupported("keyed or replicated assignment pattern");
-                    }
-                    if !self.eat_op(",") {
-                        break;
-                    }
-                }
-                self.expect_op("}")?;
-                Ok(Expr::Pattern(v, None, l))
+                self.pattern(l)
             }
             Tok::Op("'") => self.unsupported("cast"),
             _ => self.error("expected an expression"),
@@ -2478,6 +2535,73 @@ impl Parser {
 }
 
 impl Parser {
+    /// The rest of an assignment pattern after `'{` (IEEE 1800-2017 §10.9):
+    /// positional items, `key: value` items (index, member, type or
+    /// `default`), or a replication `N{a, b}`.
+    fn pattern(&mut self, l: Loc) -> R<Expr> {
+        let mut items = Vec::new();
+        loop {
+            if self.eat_kw("default") {
+                self.expect_op(":")?;
+                items.push((PatKey::Default, self.expr()?));
+            } else if matches!(self.tok(), Tok::Ident(s) if matches!(s.as_str(),
+                "int" | "integer" | "logic" | "bit" | "reg" | "byte" | "shortint" | "longint"))
+            {
+                let t = self.type_spec()?;
+                self.expect_op(":")?;
+                items.push((PatKey::Type(t), self.expr()?));
+            } else {
+                let e = self.expr()?;
+                if items.is_empty() && self.is_op("{") {
+                    // replication '{N{a, b}}
+                    self.bump();
+                    let mut v = Vec::new();
+                    loop {
+                        v.push((PatKey::Pos, self.expr()?));
+                        if !self.eat_op(",") {
+                            break;
+                        }
+                    }
+                    self.expect_op("}")?;
+                    self.expect_op("}")?;
+                    return Ok(Expr::Pattern(
+                        Box::new(Pattern {
+                            items: v,
+                            repl: Some(e),
+                        }),
+                        l,
+                    ));
+                }
+                if self.eat_op(":") {
+                    let key = match e {
+                        Expr::Id(n, _) => PatKey::Name(n),
+                        e => PatKey::Index(e),
+                    };
+                    items.push((key, self.expr()?));
+                } else {
+                    items.push((PatKey::Pos, e));
+                }
+            }
+            if !self.eat_op(",") {
+                break;
+            }
+        }
+        self.expect_op("}")?;
+        Ok(Expr::Pattern(Box::new(Pattern { items, repl: None }), l))
+    }
+
+    /// At a task call statement `t(...)`, `t;`, `p::t(...)`?
+    fn at_call_stmt(&self) -> bool {
+        match self.tok_at(1) {
+            Tok::Op("(") | Tok::Op(";") => true,
+            Tok::Op("::") => {
+                matches!(self.tok_at(2), Tok::Ident(_))
+                    && matches!(self.tok_at(3), Tok::Op("(") | Tok::Op(";"))
+            }
+            _ => false,
+        }
+    }
+
     /// `size'(e)` after a size expression, else the expression itself.
     fn size_cast(&mut self, size: Expr, l: Loc) -> R<Expr> {
         if self.is_op("'") && matches!(self.tok_at(1), Tok::Op("(")) {

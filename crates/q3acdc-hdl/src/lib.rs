@@ -33,6 +33,9 @@ pub fn primitive_ports(name: &str) -> Option<Vec<String>> {
 }
 
 #[cfg(test)]
+mod frontend_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -364,7 +367,7 @@ mod tests {
         let (_m, d) = lower(
             "module t(input wire clk, input wire [3:0] a, output logic [3:0] y);\n\
                function automatic logic [3:0] h(input string x); h = 4'd0; endfunction\n\
-               function automatic logic [3:0] k(input logic [3:0] x); while (x) x = x - 1; k = x; endfunction\n\
+               function automatic logic [3:0] k(input logic [3:0] x); wait (x) x = x - 1; k = x; endfunction\n\
                function automatic logic [3:0] ok(input logic [3:0] x); ok = x; endfunction\n\
                logic c; string s;\n\
                initial begin c = 0; @(posedge clk); repeat (3) #1; fork #1 c = 1; join $display(\"x\"); end\n\
@@ -394,7 +397,7 @@ mod tests {
         // a called non-synthesizable function reports its error
         let (_m, d) = lower(
             "module t(input wire [3:0] a, output logic [3:0] y);\n\
-               function automatic logic [3:0] k(input logic [3:0] x); while (x) x = x - 1; k = x; endfunction\n\
+               function automatic logic [3:0] k(input logic [3:0] x); wait (x) x = x - 1; k = x; endfunction\n\
                assign y = k(a) | k(a);\n\
              endmodule\n",
             "t",
@@ -415,11 +418,11 @@ mod tests {
                  w = a + ;\n\
                  case (s)\n\
                    2'd0: w = a;\n\
-                   2'd1: begin while (a) w = a; w = ~a; end\n\
+                   2'd1: begin wait (a) w = a; w = ~a; end\n\
                    2'd2 w = a;\n\
                    default: w = ~a;\n\
                  endcase\n\
-                 if (s[0]) forever w = 1; else w = 2;\n\
+                 if (s[0]) disable g; else w = 2;\n\
                  if (s[1] +) begin w = 1; end else begin w = 2; end\n\
                  w = w + 1;\n\
                end\n\
