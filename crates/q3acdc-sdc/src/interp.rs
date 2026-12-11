@@ -58,7 +58,6 @@ pub enum SdcMode {
 
 /// Commands accepted but irrelevant for CDC in P0 (SDC-I01).
 const IGNORED: &[&str] = &[
-    "set_output_delay",
     "set_clock_uncertainty",
     "set_clock_latency",
     "set_clock_transition",
@@ -102,6 +101,8 @@ const SDC_CMDS: &[&str] = &[
     "q3_cdc_static",
     "q3_cdc_input_domain",
     "set_input_delay",
+    "q3_cdc_output_domain",
+    "set_output_delay",
     "q3_cdc_sync_cell",
     "q3_cdc_min_sync_stages",
     "q3_cdc_waive",
@@ -587,6 +588,8 @@ impl<'a> Interp<'a> {
             "q3_cdc_static" => self.guard(line, |s| s.cmd_static(&args, line)),
             "q3_cdc_input_domain" => self.guard(line, |s| s.cmd_input_domain(&args, line)),
             "set_input_delay" => self.guard(line, |s| s.cmd_input_delay(&args, line)),
+            "q3_cdc_output_domain" => self.guard(line, |s| s.cmd_output_domain(&args, line)),
+            "set_output_delay" => self.guard(line, |s| s.cmd_output_delay(&args, line)),
             "q3_cdc_sync_cell" => self.guard(line, |s| s.cmd_sync_cell(&args, line)),
             "q3_cdc_min_sync_stages" => self.guard(line, |s| s.cmd_min_stages(&args, line)),
             "q3_cdc_waive" => self.guard(line, |s| s.cmd_waive(&args, line)),
@@ -1402,6 +1405,107 @@ impl<'a> Interp<'a> {
         Ok(())
     }
 
+    /// `q3_cdc_output_domain -clock C <ports>`: the output ports are captured
+    /// in clock C's domain outside the design.
+    fn cmd_output_domain(&mut self, args: &[String], line: u32) -> Result<(), Diag> {
+        let (o, pos) = self
+            .opts("q3_cdc_output_domain", args, &[], &["-clock"], &[], line)
+            .map_err(con)?;
+        let clk = o.get("-clock").and_then(|v| v.first()).ok_or_else(|| {
+            Diag::error(
+                "CON-E01",
+                self.loc(line),
+                "q3_cdc_output_domain: -clock is required",
+            )
+        })?;
+        let clock = self
+            .clock_names(std::slice::from_ref(clk), line)
+            .map_err(con)?
+            .remove(0);
+        if pos.is_empty() {
+            return Err(Diag::error(
+                "CON-E01",
+                self.loc(line),
+                "q3_cdc_output_domain: needs output ports",
+            ));
+        }
+        let objs = self.objects(&pos, ObjKind::Port, line)?;
+        for obj in objs {
+            if obj.kind != ObjKind::Port {
+                return Err(Diag::error(
+                    "CON-E01",
+                    self.loc(line),
+                    format!("q3_cdc_output_domain: '{}' is not a port", obj.name),
+                ));
+            }
+            self.cons.output_domains.push(OutputDomain {
+                clock: clock.clone(),
+                obj,
+                loc: self.loc(line),
+                from_delay: false,
+                delay_ps: None,
+            });
+        }
+        Ok(())
+    }
+
+    /// `set_output_delay -clock C <delay> <ports>`: the ports are captured in
+    /// clock C's domain outside the design. Without `-clock` (or on non-port
+    /// objects) the command has no CDC effect.
+    fn cmd_output_delay(&mut self, args: &[String], line: u32) -> Result<(), Diag> {
+        let flags = [
+            "-clock_fall",
+            "-level_sensitive",
+            "-rise",
+            "-fall",
+            "-max",
+            "-min",
+            "-add_delay",
+            "-network_latency_included",
+            "-source_latency_included",
+        ];
+        let (o, pos) = self.opts(
+            "set_output_delay",
+            args,
+            &flags,
+            &["-clock", "-reference_pin"],
+            &[],
+            line,
+        )?;
+        let Some(clk) = o.get("-clock").and_then(|v| v.first()) else {
+            self.diags.push(Diag::info(
+                "SDC-I01",
+                self.loc(line),
+                "'set_output_delay' without -clock ignored for CDC",
+            ));
+            return Ok(());
+        };
+        if pos.len() < 2 {
+            return Err(Diag::error(
+                "SDC-E02",
+                self.loc(line),
+                "set_output_delay: expected a delay value and a port list",
+            ));
+        }
+        let clock = self.clock_names(std::slice::from_ref(clk), line)?.remove(0);
+        let delay = self.num(&pos[0], "set_output_delay", line)?;
+        let delay_ps = (delay * self.time_unit_ps).round() as i64;
+        let objs = self.objects(&pos[1..], ObjKind::Port, line)?;
+        for obj in objs {
+            if obj.kind != ObjKind::Port {
+                continue;
+            }
+            self.cons.output_domains.push(OutputDomain {
+                clock: clock.clone(),
+                obj,
+                loc: self.loc(line),
+                from_delay: true,
+                delay_ps: Some(delay_ps),
+            });
+        }
+        Ok(())
+    }
+
     /// `q3_cdc_fifo -memory <glob>`: the memory (register name without its
     /// indices) of an asynchronous FIFO.
     fn cmd_fifo(&mut self, args: &[String], line: u32) -> Result<(), Diag> {
@@ -1629,6 +1733,55 @@ foo_bar 1
         let rules: Vec<_> = it.diags.iter().map(|d| d.rule).collect();
         assert_eq!(rules, vec!["SDC-I01", "SDC-E02"]);
         assert_eq!(it.diags[1].loc.line, 10);
+    }
+
+    #[test]
+    fn output_domains() {
+        let it = run(r#"
+create_clock -name clk_a -period 10 [get_ports clk_a]
+set_output_delay -clock clk_a -max -clock_fall 2.5 [get_ports din*]
+set_output_delay -clock clk_a 1 [get_clocks clk_a]
+set_output_delay 1 [get_ports din0]
+q3_cdc_output_domain -clock clk_a [get_ports din1]
+"#);
+        let d = &it.cons.output_domains;
+        assert_eq!(d.len(), 3, "{d:?}");
+        assert!(
+            d.iter()
+                .take(2)
+                .all(|x| x.from_delay && x.delay_ps == Some(2500))
+        );
+        assert_eq!(d[2].obj.name, "din1");
+        assert!(!d[2].from_delay);
+        let rules: Vec<_> = it.diags.iter().map(|d| (d.rule, d.loc.line)).collect();
+        assert_eq!(rules, vec![("SDC-I01", 5)]);
+        for (src, rule) in [
+            ("q3_cdc_output_domain [get_ports din1]\n", "CON-E01"),
+            (
+                "q3_cdc_output_domain -clock nope [get_ports din1]\n",
+                "CON-E01",
+            ),
+            ("q3_cdc_output_domain -clock clk_a\n", "CON-E01"),
+            (
+                "q3_cdc_output_domain -clock clk_a -bogus [get_ports din1]\n",
+                "CON-E01",
+            ),
+            (
+                "set_output_delay -clock clk_a [get_ports din1]\n",
+                "SDC-E02",
+            ),
+            (
+                "set_output_delay -clock clk_a x [get_ports din1]\n",
+                "SDC-E03",
+            ),
+        ] {
+            let it = run(&format!(
+                "create_clock -name clk_a -period 10 [get_ports clk_a]\n{src}"
+            ));
+            let rules: Vec<_> = it.diags.iter().map(|d| d.rule).collect();
+            assert_eq!(rules, vec![rule], "{src}");
+            assert!(it.cons.output_domains.is_empty(), "{src}");
+        }
     }
 
     fn run(src: &str) -> Interp<'static> {

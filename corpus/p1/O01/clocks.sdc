@@ -1,0 +1,5 @@
+create_clock -name A -period 10 [get_ports clk_a]
+create_clock -name B -period 7 [get_ports clk_b]
+create_generated_clock -name A2 -source [get_ports clk_a] -divide_by 2 [get_pins div/Q]
+set_input_delay -clock A 1 [get_ports din_a]
+set_input_delay -clock B 1 [get_ports din_b]

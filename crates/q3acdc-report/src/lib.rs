@@ -37,6 +37,11 @@ pub const RULES: &[(&str, Severity, &str)] = &[
         "Paths differ only in letter case",
     ),
     (
+        "INP-W03",
+        Severity::Warning,
+        "Output port without a domain is driven from a clock domain while other outputs are declared",
+    ),
+    (
         "NET-E01",
         Severity::Error,
         "Netlist syntax error or construct outside the subset",

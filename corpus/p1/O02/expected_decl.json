@@ -1,0 +1,5 @@
+{ "exit_code": 1, "crossings": 1, "groups": 1, "findings": [
+  {"rule": "CDC-U01", "objects": ["a_r", "q_b"]},
+  {"rule": "INP-W03", "objects": ["q_ft"]},
+  {"rule": "INP-W03", "objects": ["q_one"]},
+  {"rule": "INP-W03", "objects": ["q_two"]} ] }

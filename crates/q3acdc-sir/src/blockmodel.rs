@@ -29,14 +29,16 @@
 //! q3acdc-model 1
 //! module  <name>
 //! summary <errors> <warnings> <infos>
-//! port    <name> <in|out|inout> <net ids, MSB first>
+//! port    <name> <in|out|inout> <net ids, MSB first> [<clocks>]
 //! net     <id> <file:line:col> <name> <sdc> [<alias> <sdc> ...]
 //! cell    <kind> <name> <sdc> <type> <0|1 internal> <file:line:col> [<role>:<net|->:<pin>]...
 //! end
 //! ```
 //!
 //! `<sdc>` is the object's SDC-form name (`/` hierarchy), or `=` when it
-//! equals the internal name.
+//! equals the internal name. `<clocks>` (optional, space-separated) are the
+//! clocks of the block's constraints that capture an output port outside the
+//! block (`set_output_delay -clock`, `q3_cdc_output_domain`).
 
 use crate::model::*;
 use q3acdc_text::{Diag, Loc};
@@ -54,6 +56,9 @@ pub struct ModelPort {
     pub output: bool,
     /// Model nets of the bits, MSB first.
     pub bits: Vec<u32>,
+    /// Declared domain of an output port: the block's clocks that capture
+    /// it outside the block, sorted (empty when undeclared).
+    pub clocks: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -276,6 +281,7 @@ pub fn extract(sir: &Sir, summary: (usize, usize, usize)) -> BlockModel {
                     input: false,
                     output: false,
                     bits: Vec::new(),
+                    clocks: Vec::new(),
                 });
                 ports.len() - 1
             }
@@ -382,6 +388,8 @@ fn unesc(s: &str) -> String {
             match it.next() {
                 Some('t') => out.push('\t'),
                 Some('n') => out.push('\n'),
+                // a space inside a space-separated list (clock names)
+                Some('s') => out.push(' '),
                 Some(o) => out.push(o),
                 None => out.push('\\'),
             }
@@ -542,7 +550,16 @@ impl BlockModel {
                 _ => "out",
             };
             let bits: Vec<String> = p.bits.iter().map(|&b| net_str(b)).collect();
-            s += &format!("port\t{}\t{dir}\t{}\n", esc(&p.name), bits.join(" "));
+            s += &format!("port\t{}\t{dir}\t{}", esc(&p.name), bits.join(" "));
+            if !p.clocks.is_empty() {
+                let ks: Vec<String> = p
+                    .clocks
+                    .iter()
+                    .map(|k| esc(k).replace(' ', "\\s"))
+                    .collect();
+                s += &format!("\t{}", ks.join(" "));
+            }
+            s.push('\n');
         }
         for (i, n) in self.nets.iter().enumerate() {
             s += &format!("net\t{i}\t{}", loc_str(&n.loc));
@@ -601,7 +618,7 @@ impl BlockModel {
                     let n = |s: &str| s.parse::<usize>().map_err(|_| bad());
                     m.summary = (n(f[1])?, n(f[2])?, n(f[3])?);
                 }
-                "port" if f.len() == 4 => {
+                "port" if f.len() == 4 || f.len() == 5 => {
                     let (input, output) = match f[2] {
                         "in" => (true, false),
                         "out" => (false, true),
@@ -616,11 +633,17 @@ impl BlockModel {
                             b.parse().map_err(|_| bad())?
                         });
                     }
+                    let clocks = match f.get(4) {
+                        Some(ks) if !ks.is_empty() => ks.split(' ').map(unesc).collect(),
+                        Some(_) => return Err(bad()),
+                        None => Vec::new(),
+                    };
                     m.ports.push(ModelPort {
                         name: unesc(f[1]),
                         input,
                         output,
                         bits,
+                        clocks,
                     });
                 }
                 "net" if f.len() >= 5 && f.len() % 2 == 1 => {

@@ -1004,6 +1004,11 @@ pub fn abstract_block(sir: &Sir, d: &Domains, res: &crate::CdcResult, top: &str)
             if !unknown {
                 set("associated_from_clocks", names(&from));
             }
+            // the declared capture domain outside the block
+            // (`set_output_delay -clock`, `q3_cdc_output_domain`)
+            if let Some(ks) = d.out_domain.get(pc) {
+                set("associated_to_clocks", names(&ks.iter().copied().collect()));
+            }
             set("associated_from_reset", resets.into_iter().collect());
             if combo {
                 set("logic", vec!["combo".into()]);

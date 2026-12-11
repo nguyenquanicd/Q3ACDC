@@ -1,0 +1,5 @@
+q3acdc 1
+top "top"
+rtl "top.sv"
+sdc "top.sdc"
+accellera "blk.tcl"

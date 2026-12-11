@@ -14,7 +14,9 @@
 //! enable, reset or set pin of a sequential cell, or an output port), going
 //! through combinational cells only (constant mux selects respected).
 //! `-from`/`-to` objects: a clock stands for every startpoint/endpoint it
-//! clocks (an input port with `set_input_delay -clock` included), a cell or a
+//! clocks (an input port with `set_input_delay -clock` and an output port
+//! with `set_output_delay -clock` or `q3_cdc_output_domain` included;
+//! crossings into such an output port are checked like any other), a cell or a
 //! pin of a sequential cell for that cell, a hierarchical cell for every
 //! sequential cell inside it, a port for its port cell, and a net or a pin of
 //! a combinational cell for that net (the path passes through it). `-through`
@@ -255,6 +257,7 @@ fn cell_clocks(d: &Domains, c: u32, kind: CellKind) -> Vec<u32> {
             Some(PortDomain::Clock(k)) => vec![*k],
             _ => Vec::new(),
         },
+        CellKind::OutPort => d.out_domain.get(&c).cloned().unwrap_or_default(),
         k if k.is_sequential() => d.seq_clocks[c as usize].iter().map(|e| e.0).collect(),
         _ => Vec::new(),
     };
@@ -564,7 +567,8 @@ impl V<'_> {
         let mut by_set: BTreeMap<Vec<u32>, Vec<u32>> = BTreeMap::new();
         for &e in ends {
             let ke = cell_clocks(d, e, self.kind(e));
-            if !ke.is_empty() && self.kind(e).is_sequential() {
+            if !ke.is_empty() && (self.kind(e).is_sequential() || self.kind(e) == CellKind::OutPort)
+            {
                 by_set.entry(ke).or_default().push(e);
             }
         }
@@ -922,9 +926,9 @@ pub fn validate(sir: &Sir, d: &Domains, cons: &Constraints, res: &CdcResult) -> 
     }
 
     // crossing ends as the exceptions see them
-    let xend = |name: &str, clock: &str, dest: bool| -> XEnd {
+    let xend = |name: &str, clock: &str, dest: bool, port: bool| -> XEnd {
         let mut clocks: Vec<u32> = d.clock_id(clock).into_iter().collect();
-        if let Some(c) = sir.cell_by_name(name) {
+        if !port && let Some(c) = sir.cell_by_name(name) {
             clocks.extend(cell_clocks(d, c, sir.cells[c as usize].kind));
             clocks.sort();
             clocks.dedup();
@@ -935,7 +939,16 @@ pub fn validate(sir: &Sir, d: &Domains, cons: &Constraints, res: &CdcResult) -> 
                 clocks,
             };
         }
-        match sir.ports.iter().find(|p| p.0 == name) {
+        let want = if dest {
+            CellKind::OutPort
+        } else {
+            CellKind::InPort
+        };
+        match sir
+            .ports
+            .iter()
+            .find(|p| p.0 == name && (!port || sir.cells[p.1 as usize].kind == want))
+        {
             Some(p) => XEnd {
                 cell: p.1,
                 net: p.2,
@@ -965,8 +978,8 @@ pub fn validate(sir: &Sir, d: &Domains, cons: &Constraints, res: &CdcResult) -> 
             continue;
         }
         let (src, dst) = (
-            xend(&x.source, &x.source_clock, false),
-            xend(&x.dest, &x.dest_clock, true),
+            xend(&x.source, &x.source_clock, false, false),
+            xend(&x.dest, &x.dest_clock, true, x.dest_port),
         );
         if dst.cell == NONE {
             continue;
@@ -997,10 +1010,17 @@ pub fn validate(sir: &Sir, d: &Domains, cons: &Constraints, res: &CdcResult) -> 
     for g in gorder {
         let idx = &uncovered[&g];
         let x = &res.crossings[idx[0]];
-        let loc = sir
-            .cell_by_name(&x.dest)
-            .map(|c| sir.cell_loc(c))
-            .unwrap_or_default();
+        let loc = if x.dest_port {
+            sir.ports
+                .iter()
+                .find(|p| p.0 == x.dest && sir.cells[p.1 as usize].kind == CellKind::OutPort)
+                .map(|p| sir.cell_loc(p.1))
+                .unwrap_or_default()
+        } else {
+            sir.cell_by_name(&x.dest)
+                .map(|c| sir.cell_loc(c))
+                .unwrap_or_default()
+        };
         let n = total[&g];
         let bits = if n > 1 {
             format!(" ({} of {n} bits of the group)", idx.len())
@@ -1082,8 +1102,8 @@ pub fn validate(sir: &Sir, d: &Domains, cons: &Constraints, res: &CdcResult) -> 
         for &i in &b.bits {
             let x = &res.crossings[i];
             let (src, dst) = (
-                xend(&x.source, &x.source_clock, false),
-                xend(&x.dest, &x.dest_clock, true),
+                xend(&x.source, &x.source_clock, false, false),
+                xend(&x.dest, &x.dest_clock, true, x.dest_port),
             );
             if dst.cell == NONE {
                 continue;
@@ -1160,8 +1180,8 @@ pub fn validate(sir: &Sir, d: &Domains, cons: &Constraints, res: &CdcResult) -> 
             for &i in &holds[g] {
                 let x = &res.crossings[i];
                 let (src, dst) = (
-                    xend(&x.source, &x.source_clock, false),
-                    xend(&x.dest, &x.dest_clock, true),
+                    xend(&x.source, &x.source_clock, false, false),
+                    xend(&x.dest, &x.dest_clock, true, x.dest_port),
                 );
                 let Some(&lat) = latency.get(&dst.cell) else {
                     continue;

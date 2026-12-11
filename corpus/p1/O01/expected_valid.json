@@ -1,0 +1,9 @@
+{ "exit_code": 1, "crossings": 3, "groups": 3, "check_rules": ["SDC-V06"], "findings": [
+  {"rule": "CDC-S01", "objects": ["a_q", "bs1"]},
+  {"rule": "CDC-U01", "objects": ["a_r", "q_mix"]},
+  {"rule": "CDC-U01", "objects": ["a_r", "q_x"]},
+  {"rule": "CLK-I02", "objects": ["a_r", "q_div"]},
+  {"rule": "INP-W03", "objects": ["q_free"]},
+  {"rule": "SDC-V01", "objects": ["a_q", "bs1"]},
+  {"rule": "SDC-V01", "objects": ["a_r", "q_x"]},
+  {"rule": "SDC-V02", "objects": ["a_r", "q_div"]} ] }

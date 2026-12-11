@@ -24,7 +24,8 @@ fn clocks_of(d: &Domains, c: u32) -> Vec<String> {
         .collect()
 }
 
-/// Cone of destination cell `dest` as JSON (`format` "q3acdc-cone").
+/// Cone of destination cell `dest` (a sequential cell, or an output port
+/// with a declared domain) as JSON (`format` "q3acdc-cone").
 /// With `taint`, every cell also gets the τ of its output (`"taint"`).
 pub fn cone_json(
     sir: &Sir,
@@ -33,13 +34,25 @@ pub fn cone_json(
     dest: &str,
     max_cells: usize,
 ) -> Result<Json, String> {
-    let dc = sir
+    // a sequential cell, or an output port with a declared domain
+    let seq = sir
         .cell_by_name(dest)
-        .ok_or_else(|| format!("no cell named '{dest}'"))?;
+        .filter(|&c| sir.cells[c as usize].kind.is_sequential());
+    let out_port = || {
+        sir.ports
+            .iter()
+            .find(|p| p.0 == dest && d.out_domain.contains_key(&p.1))
+            .map(|p| p.1)
+    };
+    let dc = match seq.or_else(out_port) {
+        Some(c) => c,
+        None if sir.cell_by_name(dest).is_some() => {
+            return Err(format!("'{dest}' is not a sequential element"));
+        }
+        None => return Err(format!("no cell named '{dest}'")),
+    };
     let kind = sir.cells[dc as usize].kind;
-    if !kind.is_sequential() {
-        return Err(format!("'{dest}' is not a sequential element"));
-    }
+    let dest_port = kind == CellKind::OutPort;
     let latch = matches!(kind, CellKind::Latch { .. });
 
     // node per cell (and per quasi-static net, which ends a path on its own)
@@ -96,7 +109,13 @@ pub fn cone_json(
             Key::Cell(c) => {
                 let cell = &sir.cells[c as usize];
                 let k = cell.kind;
-                let (role, domain, clocks) = if c == dc {
+                let (role, domain, clocks) = if c == dc && dest_port {
+                    let ks: Vec<String> = d.out_domain[&c]
+                        .iter()
+                        .map(|&k| d.clocks[k as usize].name.clone())
+                        .collect();
+                    ("dest", "clock", ks)
+                } else if c == dc {
                     ("dest", "clock", clocks_of(d, c))
                 } else if k.is_sequential() {
                     ("source", "clock", clocks_of(d, c))
@@ -121,7 +140,7 @@ pub fn cone_json(
                     }
                 };
                 let name = match k {
-                    CellKind::InPort => sir
+                    CellKind::InPort | CellKind::OutPort => sir
                         .ports
                         .iter()
                         .find(|p| p.1 == c)
@@ -142,6 +161,15 @@ pub fn cone_json(
             (Some(t), Key::Cell(c)) if sir.out_net(c) != NONE => {
                 j.with("taint", t.of(sir.out_net(c)).label())
             }
+            // an output port: the τ of the net it reads
+            (Some(t), Key::Cell(c)) if c == dc && dest_port => {
+                let n = sir.ports.iter().find(|p| p.1 == c).map_or(NONE, |p| p.2);
+                if n == NONE {
+                    j
+                } else {
+                    j.with("taint", t.of(n).label())
+                }
+            }
             (Some(t), Key::StaticNet(n) | Key::IpPin(n)) => j.with("taint", t.of(n).label()),
             _ => j,
         };
@@ -154,7 +182,9 @@ pub fn cone_json(
         sir.cell_pins(c)
             .filter(|&p| {
                 let r = sir.pin(p).role();
-                if is_dest {
+                if is_dest && dest_port {
+                    !r.is_driver()
+                } else if is_dest {
                     r == Role::D || (!latch && r == Role::En)
                 } else {
                     matches!(r, Role::In | Role::Sel | Role::Clk | Role::En | Role::Te)
