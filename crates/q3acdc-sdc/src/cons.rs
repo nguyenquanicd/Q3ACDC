@@ -147,6 +147,70 @@ pub struct FifoDecl {
     pub loc: Loc,
 }
 
+/// Kind of a timing exception and its value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExcKind {
+    /// `set_false_path`; `setup`/`hold` say which checks it removes (both
+    /// unless `-setup` or `-hold` is given).
+    FalsePath { setup: bool, hold: bool },
+    /// `set_max_delay`, delay in picoseconds.
+    MaxDelay { delay_ps: i64, datapath_only: bool },
+    /// `set_min_delay`, delay in picoseconds.
+    MinDelay { delay_ps: i64 },
+    /// `set_multicycle_path`: the multiplier, the check it applies to
+    /// (`-setup` unless `-hold` is given) and its reference clock (`-start`
+    /// for the launch clock, the capture clock otherwise).
+    Multicycle { mult: i64, hold: bool, start: bool },
+}
+
+/// One endpoint list of an exception (`-from` or `-to`).
+/// `None`: the option was not given (any object); `Some(v)`: the objects it
+/// names (empty when none of its patterns matched: the exception then
+/// matches no path).
+pub type ExcObjs = Option<Vec<Obj>>;
+
+/// A timing exception (`set_false_path`, `set_max_delay`, `set_min_delay`,
+/// `set_multicycle_path`). `-rise_*`/`-fall_*` forms are folded into the
+/// plain ones. A timing exception never makes a crossing safe: it declares
+/// clock relations (clock-to-clock false paths) and feeds the constraint
+/// validation (SDC-V01..V06).
+#[derive(Clone, Debug)]
+pub struct Exception {
+    pub kind: ExcKind,
+    pub from: ExcObjs,
+    /// `-through` lists in order; a path must pass through one object of
+    /// each list, in this order.
+    pub through: Vec<Vec<Obj>>,
+    pub to: ExcObjs,
+    pub loc: Loc,
+}
+
+impl Exception {
+    /// The SDC command that declared it.
+    pub fn command(&self) -> &'static str {
+        match self.kind {
+            ExcKind::FalsePath { .. } => "set_false_path",
+            ExcKind::MaxDelay { .. } => "set_max_delay",
+            ExcKind::MinDelay { .. } => "set_min_delay",
+            ExcKind::Multicycle { .. } => "set_multicycle_path",
+        }
+    }
+
+    /// Clock-to-clock form: `-from` and `-to` both name clocks only and
+    /// there is no `-through`. Returns (from clocks, to clocks).
+    pub fn clock_pair(&self) -> Option<(Vec<&str>, Vec<&str>)> {
+        fn clocks(v: &ExcObjs) -> Option<Vec<&str>> {
+            let v = v.as_ref()?;
+            (!v.is_empty() && v.iter().all(|o| o.kind == ObjKind::Clock))
+                .then(|| v.iter().map(|o| o.name.as_str()).collect())
+        }
+        if !self.through.is_empty() {
+            return None;
+        }
+        Some((clocks(&self.from)?, clocks(&self.to)?))
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Constraints {
     pub clocks: Vec<ClockDef>,
@@ -158,6 +222,8 @@ pub struct Constraints {
     pub min_stages: Vec<MinStages>,
     pub waivers: Vec<Waiver>,
     pub fifos: Vec<FifoDecl>,
+    /// Timing exceptions in source order.
+    pub exceptions: Vec<Exception>,
 }
 
 impl Constraints {

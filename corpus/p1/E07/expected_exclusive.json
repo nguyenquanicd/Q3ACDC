@@ -1,0 +1,2 @@
+{ "exit_code": 0, "crossings": 0, "groups": 0, "check_rules": ["SDC-V06", "SDC-V07"], "findings": [
+  {"rule": "SDC-W02", "objects": ["A", "B"]} ] }

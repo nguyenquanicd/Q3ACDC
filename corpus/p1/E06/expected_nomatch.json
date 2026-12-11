@@ -1,0 +1,5 @@
+{ "exit_code": 0, "crossings": 2, "groups": 2, "check_rules": ["SDC-V06", "SDC-V07"], "findings": [
+  {"rule": "CDC-S01", "objects": ["a_q", "bs1"]},
+  {"rule": "CDC-S01", "objects": ["b_q", "as1"]},
+  {"rule": "SDC-V06", "objects": ["a_p"], "loc": "cnomatch.sdc:2:1"},
+  {"rule": "SDC-W01", "objects": ["nothing*"]} ] }

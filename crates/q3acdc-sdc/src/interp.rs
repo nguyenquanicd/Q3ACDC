@@ -11,6 +11,9 @@ use std::collections::BTreeMap;
 type Opts = BTreeMap<String, Vec<String>>;
 use std::sync::Arc;
 
+#[path = "exc.rs"]
+mod exc;
+
 /// Design object lookup. Patterns use SDC form (`/` hierarchy separator).
 /// Implementations return internal names (see [`Obj`]) in a deterministic order.
 pub trait ObjectDb {
@@ -28,10 +31,6 @@ pub enum SdcMode {
 
 /// Commands accepted but irrelevant for CDC in P0 (SDC-I01).
 const IGNORED: &[&str] = &[
-    "set_false_path",
-    "set_max_delay",
-    "set_min_delay",
-    "set_multicycle_path",
     "set_output_delay",
     "set_clock_uncertainty",
     "set_clock_latency",
@@ -83,7 +82,10 @@ const SDC_CMDS: &[&str] = &[
 ];
 
 fn is_builtin(name: &str) -> bool {
-    TCL_CMDS.contains(&name) || SDC_CMDS.contains(&name) || IGNORED.contains(&name)
+    TCL_CMDS.contains(&name)
+        || SDC_CMDS.contains(&name)
+        || IGNORED.contains(&name)
+        || exc::EXC_CMDS.contains(&name)
 }
 
 /// Maximum number of commands evaluated by one interpreter (all files together).
@@ -536,6 +538,9 @@ impl<'a> Interp<'a> {
             "q3_cdc_min_sync_stages" => self.guard(line, |s| s.cmd_min_stages(&args, line)),
             "q3_cdc_waive" => self.guard(line, |s| s.cmd_waive(&args, line)),
             "q3_cdc_fifo" => self.guard(line, |s| s.cmd_fifo(&args, line)),
+            n if exc::EXC_CMDS.contains(&n) => {
+                self.guard(line, |s| s.cmd_exception(n, &args, line))
+            }
             n if IGNORED.contains(&n) => {
                 self.diags.push(Diag::info(
                     "SDC-I01",
@@ -725,6 +730,7 @@ impl<'a> Interp<'a> {
                     .iter()
                     .chain(SDC_CMDS)
                     .chain(IGNORED)
+                    .chain(exc::EXC_CMDS)
                     .map(|s| s.to_string())
                     .chain(self.procs.keys().cloned())
                     .filter(|n| glob_match(p, n))
@@ -1544,7 +1550,7 @@ foreach c {clk_a clk_b} {
 }
 create_generated_clock -name div2 -source [get_ports clk_a] -divide_by 2 [get_pins u_div/Q]
 set_clock_groups -asynchronous -group {clk_a div2} -group [get_clocks clk_b]
-set_false_path -from x
+set_output_delay 1 x
 q3_cdc_input_domain -clock clk_a [get_ports din*]
 foo_bar 1
 "#;

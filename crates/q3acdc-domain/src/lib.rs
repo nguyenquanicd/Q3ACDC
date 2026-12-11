@@ -9,7 +9,9 @@ use q3acdc_text::{Diag, Loc};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub mod compact;
+mod excrel;
 pub use compact::{ClockSet, ClockSets, Consts, SparseClocks};
+use excrel::exception_relations;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DefaultRel {
@@ -734,6 +736,14 @@ pub fn infer(sir: &Sir, cons: &Constraints, opt: &Options) -> Domains {
             rel_reason[b * nc + a] = "set_clock_groups";
         }
     }
+    exception_relations(
+        cons,
+        &clocks,
+        &set_by_group,
+        &mut rel,
+        &mut rel_reason,
+        &mut diags,
+    );
 
     // input port domains
     let mut port_domain = BTreeMap::new();
