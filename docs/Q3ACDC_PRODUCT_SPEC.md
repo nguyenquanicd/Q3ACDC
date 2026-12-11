@@ -335,8 +335,10 @@ The chunk size is fixed, so the split never depends on the thread count. Any err
 - packed `enum` and `struct packed`, and multi-dimensional packed arrays;
 - `assign`, `always`, `always_ff`, `always_comb` and `always_latch`;
 - generate `for`/`if`/`case` and named blocks;
-- `function` with `return`, and declarations inside `begin…end` blocks and functions (lowered as `<label>.<name>`, or `$blk<line>.<name>` for an unnamed block);
-- unpacked arrays `[N]` (= `[0:N-1]`) and constant parameter arrays with `'{a, b, …}` or `'{default: x}`;
+- `function` with `return` and `input`/`output`/`inout`/`ref` arguments (outputs are assigned back left to right after inline expansion), `task` without timing control, and declarations inside `begin…end` blocks and functions (lowered as `<label>.<name>`, or `$blk<line>.<name>` for an unnamed block);
+- unpacked arrays with any number of dimensions (`[N]` = `[0:N-1]`, `[4][2]`): each word is a variable `m[i][j]`; a variable index builds a decoder over its own dimension; a partial index `m[i]` is a sub-array, used in whole-array assignments, patterns, array ports (connected word by word) and array arguments. At most 1,048,576 words per array;
+- assignment patterns: positional, index keys, `default`, replication `'{N{…}}`, struct member names and type keys, with IEEE 1800-2017 §10.9 precedence; each element takes its slot's width; nested patterns for sub-arrays;
+- `while`, `do…while`, `repeat`, `forever`, `break`, `continue`: unrolled like `for` when the condition is constant on every pass still in the loop (at most 65,536 passes); a signal-dependent condition is HDL-E05;
 - size casts by any constant expression, such as `$bits(x)'(e)` and `(W+1)'(e)`;
 - loop variables of any integer type, signed or unsigned;
 - attributes with values, `(* a = "v" *)`;
@@ -858,8 +860,8 @@ q3_cdc_waive -rule <glob> [-from <glob>] [-to <glob>] [-objects <glob>] -reason 
 
 | Method | Scope |
 |---|---|
-| Unit tests | 130 tests in 43 suites, all passing |
-| Regression corpus | 82 cases (P0 C01–C36, P1 A/F/H/K/M/R/S/V/W/X), 97 manifests, each with expected findings, exit code and counts |
+| Unit tests | 155 tests in 43 suites, all passing |
+| Regression corpus | 87 cases (P0 C01–C36, P1 A/F/H/K/M/R/S/V/W/X), 102 manifests, each with expected findings, exit code and counts |
 | Thread determinism | The JSON report of every case is compared at 1 and 4 threads |
 | Slow oracle | A path-enumerating crossing oracle written from the definition must equal the engine on every corpus case and on 40 random netlists; taint, RDC and templates are checked too |
 | Mutants | Seeded synchronizer faults (one stage, logic before, logic between, inverter between, middle fanout, multiple sources, bypass) must each be caught: 28 of 28 |
@@ -995,7 +997,7 @@ Independent DRAT certification is a strong argument here: a "proven" verdict doe
 
 | Area | Limitation |
 |---|---|
-| RTL | Not supported: unpacked structs, unions, multi-dimensional unpacked arrays, keyed or replicated assignment patterns (`'{0: a}`, `'{N{a}}`), overriding a parameter array from an instance, output/inout/ref function arguments, `task`, `defparam`, `class`, `while`/`repeat`/`forever`/`fork`/`break`/`continue`, `case inside`, interface arrays, virtual interfaces, and system functions other than `$signed`, `$unsigned`, `$clog2` and `$bits`. x/z literals lower to 0. Loops are capped at 65,536 iterations |
+| RTL | Not supported: unpacked structs and unpacked typedefs, unions, struct-typed parameters, overriding a parameter array from an instance, functions returning arrays, default values of array arguments, named argument binding `.a(x)`, multi-dimensional instance arrays, member select on words of struct-typed memories, tasks with timing control in synthesizable code, `defparam`, `class`, `fork`, loops with a signal-dependent condition, `case inside`, interface arrays, virtual interfaces, and system functions other than `$signed`, `$unsigned`, `$clog2` and `$bits`. x/z literals lower to 0. Loops are capped at 65,536 iterations |
 | Netlist | Integer parameters only; no positional connections; no operators in `assign`; up to 100 errors per file |
 | Liberty | Bus, bundle and statetable cells, and clock gates without pin roles, are black boxes |
 | SDC | Timing exceptions have no CDC effect; a `proc` cannot redefine a built-in command (`SDC-W04`); no `catch`, `while` or arrays; periods assumed in ns; `set_case_analysis` takes 0/1 only |

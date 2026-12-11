@@ -45,8 +45,10 @@ It reads RTL or gate-level netlists together with SDC constraints, and it keeps 
   - `logic`, packed structs, enums and packages;
   - interfaces with modports;
   - generate `if`/`for`/`case` blocks and parameter specialisation;
-  - unpacked arrays `[N]` and constant parameter arrays with `'{...}` patterns;
-  - declarations inside procedural blocks, functions with `return`, typed loop variables (`int unsigned`…);
+  - unpacked arrays with any number of dimensions (`m [4][2]`, `[N]`), including array ports and array function/task arguments;
+  - assignment patterns in every form: positional, keyed (`'{0: a}`), replicated (`'{N{a}}`), struct members, type keys and `default` (for example `mem <= '{default: '0};`);
+  - declarations inside procedural blocks; functions with `return` and `output`/`inout`/`ref` arguments; `task` without timing control;
+  - `for`, `while`, `do…while`, `repeat` and `forever` loops with `break`/`continue`, unrolled when the condition is constant on each pass; typed loop variables (`int unsigned`…);
   - size casts by any constant expression (`$bits(x)'(e)`, `(W+1)'(e)`), `inside`, and `+:`/`-:` part selects, including a variable base on the left-hand side;
   - attributes with values, and elaboration tasks (`$error`, `$warning`…) in generate blocks.
 
@@ -206,13 +208,13 @@ Milestones come from the roadmap in [docs/Q3ACDC_BRAINSTORM.md](docs/Q3ACDC_BRAI
 | 2M cells | peak memory 233 MB |
 | S-IR size | 74.8 bytes per cell at 1M, 76.8 at 10M (target ≤ 100) |
 | Determinism | Reports byte-identical with 1, 4 and 8 threads, and between Windows and Linux |
-| Tests | 130 tests in 43 suites, all passing; `cargo fmt` and `clippy -D warnings` clean |
-| Corpus | 82 cases (97 manifests) with expected results: P0 C01–C36 and P1 (46 cases, including Accellera A01–A03 and the regression cases for the 2026-12-10 issue report) |
+| Tests | 155 tests in 43 suites, all passing; `cargo fmt` and `clippy -D warnings` clean |
+| Corpus | 87 cases (102 manifests) with expected results: P0 C01–C36 and P1 (51 cases, including Accellera A01–A03 and the regression cases for the 2026-12-10 issue report) |
 | Robustness | 28 of 28 seeded synchronizer mutants caught; metamorphic invariance under renaming and reordering; byte-level fuzzing of every corpus input |
 | Oracle | A slow, path-enumerating crossing oracle written from the definition agrees with the engine on every corpus case and on random netlists |
 | CI | GitHub Actions: lint, tests on Windows x86-64, Linux x86-64 and Linux arm64, a static musl build, and a cross-platform report comparison |
 
-**Known gaps in the SystemVerilog front end:** unpacked structs, unions, multi-dimensional unpacked arrays, keyed or replicated assignment patterns (`'{0: a}`, `'{N{a}}`), `task`, `while`/`repeat`/`forever` loops, output/inout function arguments, interface arrays and virtual interfaces are not supported. Timing exceptions in SDC (`set_false_path` and similar) are accepted but have no effect on CDC.
+**Known gaps in the SystemVerilog front end:** unpacked structs and unpacked typedefs, unions, struct-typed parameters, functions returning arrays, named argument binding `.a(x)`, tasks with timing control in synthesizable code, loops whose condition depends on a signal, `$size`/`$dimensions`, interface arrays and virtual interfaces are not supported. Timing exceptions in SDC (`set_false_path` and similar) are accepted but have no effect on CDC.
 
 **Open items, both optional:**
 - **Publicly trusted signing.** Binaries are signed with a self-signed certificate. A certificate from a CA would make the signature trusted on other machines.
