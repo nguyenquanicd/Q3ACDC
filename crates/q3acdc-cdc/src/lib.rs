@@ -36,6 +36,9 @@ pub struct Crossing {
     /// The proven template a safe crossing's synchronizer is an instance of
     /// (brainstorm §3.3); `None` for violations.
     pub template: Option<Template>,
+    /// The destination is an output port with a declared domain
+    /// (`set_output_delay -clock`, `q3_cdc_output_domain`), not a cell.
+    pub dest_port: bool,
 }
 
 /// A synchronizer template: proven once, inherited by every instance.
@@ -909,6 +912,8 @@ struct Emit {
     hazard: Option<String>,
     /// Scheme rule that classified the first stage.
     rule_idx: usize,
+    /// The destination is a declared output port.
+    dest_port: bool,
 }
 
 /// Conflict budget of the combinational glitch check.
@@ -1025,8 +1030,200 @@ fn emit(
                 (_, Some("mcp")) => Some(Template::Rule(e.rule_idx as u16)),
                 (_, Some(_)) => Some(Template::Nff(stages)),
             },
+            dest_port: e.dest_port,
         });
     }
+}
+
+/// Sort the sources of a destination's cone: no-domain inputs and
+/// blackboxes are noted, quasi-static crossings reported (CDC-Q01),
+/// synchronous paths of different ratio noted (CLK-I02); the asynchronous
+/// sources are returned with (source clock, destination clock).
+fn classify_sources<'c>(
+    ctx: &Ctx,
+    cone: &'c Cone,
+    dest_clocks: &[u32],
+    dest: &str,
+    ddom: &str,
+    loc_cell: u32,
+    out: &mut DestOut,
+) -> Vec<(&'c Source, String, String)> {
+    let (sir, d) = (ctx.sir, ctx.d);
+    let mut crossing_srcs: Vec<(&Source, String, String)> = Vec::new();
+    for s in &cone.sources {
+        if s.dom == SrcDom::NoDomain {
+            out.nodom_ports.push(s.name.clone());
+            continue;
+        }
+        if let SrcDom::Unknown(b) = &s.dom
+            && !s.static_decl
+        {
+            out.bb_cells.push((b.clone(), s.cell));
+        }
+        let (a, i2) = ctx.relate(&s.dom, dest_clocks);
+        match a {
+            Some((sclk, dclk)) => {
+                if s.static_decl {
+                    let (gid, _) = group_id(&s.name, dest, &dom_label(d, &s.dom), ddom, "CDC-Q01");
+                    out.findings.push(Finding {
+                        diag: Diag::info(
+                            "CDC-Q01",
+                            sir.cell_loc(loc_cell),
+                            format!(
+                                "crossing from quasi-static '{}' to '{}' (user assumption)",
+                                s.name, dest
+                            ),
+                        )
+                        .with_objects(vec![s.name.clone(), dest.to_string()]),
+                        group: Some(gid),
+                        waiver: None,
+                    });
+                    out.crossings.push(Crossing {
+                        source: s.name.clone(),
+                        dest: dest.to_string(),
+                        source_clock: sclk,
+                        dest_clock: dclk,
+                        verdict: "ASSUMED",
+                        scheme: None,
+                        stages: 0,
+                        rule: "CDC-Q01",
+                        group: gid,
+                        template: None,
+                        dest_port: sir.cells[loc_cell as usize].kind == CellKind::OutPort,
+                    });
+                } else {
+                    crossing_srcs.push((s, sclk, dclk));
+                }
+            }
+            None if i2 => {
+                out.findings.push(Finding {
+                    diag: Diag::info(
+                        "CLK-I02",
+                        sir.cell_loc(loc_cell),
+                        format!(
+                            "data path between synchronous clocks of different ratio: '{}' -> '{}'",
+                            s.name, dest
+                        ),
+                    )
+                    .with_objects(vec![s.name.clone(), dest.to_string()]),
+                    group: None,
+                    waiver: None,
+                });
+            }
+            None => {}
+        }
+    }
+    crossing_srcs
+}
+
+/// An output port with a declared domain (`dest_clocks`, the clocks that
+/// capture it outside the design) is a destination of its own: a source of
+/// an asynchronous domain reaching it through combinational logic is a
+/// crossing, and no synchronizer can follow it inside the design (CDC-U01).
+/// A port driven from its own domain (a synchronizer's last stage
+/// included) is not a crossing.
+fn analyze_out_port(
+    ctx: &Ctx,
+    sc: &mut Scratch,
+    port: &str,
+    c: u32,
+    n: u32,
+    dest_clocks: &[u32],
+) -> DestOut {
+    let (sir, d) = (ctx.sir, ctx.d);
+    let mut out = DestOut::default();
+    if n == NONE || d.consts[n as usize].is_some() || !ctx.filter_pass(dest_clocks, &[n]) {
+        return out;
+    }
+    let cone = walk_cone(ctx, sc, &[n], dest_clocks);
+    if cone.sources.is_empty() {
+        return out;
+    }
+    let ddom = dest_clocks
+        .iter()
+        .map(|&k| d.clocks[k as usize].name.as_str())
+        .collect::<Vec<_>>()
+        .join("+");
+    let crossing_srcs = classify_sources(ctx, &cone, dest_clocks, port, &ddom, c, &mut out);
+    if crossing_srcs.is_empty() {
+        return out;
+    }
+    let mut srcs: Vec<String> = crossing_srcs
+        .iter()
+        .map(|(s, _, _)| s.name.clone())
+        .collect();
+    srcs.sort();
+    let mut objs = srcs.clone();
+    objs.push(port.to_string());
+    let first = crossing_srcs[0].0;
+    let domains: BTreeSet<&SrcDom> = crossing_srcs.iter().map(|(s, _, _)| &s.dom).collect();
+    let e = Emit {
+        cell: c,
+        dest: port.to_string(),
+        loc: sir.cell_loc(c),
+        objs,
+        srcs,
+        first_name: first.name.clone(),
+        sdom: dom_label(d, &first.dom),
+        ddom: ddom.clone(),
+        crossing: crossing_srcs
+            .iter()
+            .map(|(s, a, b)| (s.name.clone(), a.clone(), b.clone()))
+            .collect(),
+        ndomains: domains.len(),
+        min: 0,
+        glitch_free_logic: None,
+        comb_proven: false,
+        hazard: None,
+        rule_idx: usize::MAX,
+        dest_port: true,
+    };
+    let note = format!(
+        "output port captured in '{ddom}' outside the design, no synchronizer can follow inside it"
+    );
+    emit(&e, &["CDC-U01"], None, 0, &note, &mut out);
+    // the port is not an element: nothing inside the design is tainted
+    out.capture = None;
+    out
+}
+
+/// INP-W03 for an output port without a declared domain: the domains of
+/// the sequential elements, IP pins and inputs with a domain that drive it
+/// through combinational logic (quasi-static and no-domain sources left
+/// out). Returns the domain labels, sorted.
+fn out_port_domains(ctx: &Ctx, n: u32) -> Vec<String> {
+    let (sir, d) = (ctx.sir, ctx.d);
+    let mut doms: BTreeSet<String> = BTreeSet::new();
+    let mut seen: BTreeSet<u32> = BTreeSet::new();
+    let mut stack = vec![n];
+    let mut ins = Vec::new();
+    while let Some(x) = stack.pop() {
+        if x == NONE || !seen.insert(x) || d.consts[x as usize].is_some() {
+            continue;
+        }
+        let Some(c) = sir.driver_cell(x) else {
+            continue;
+        };
+        let comb = matches!(
+            sir.cells[c as usize].kind,
+            CellKind::Comb(_) | CellKind::Icg
+        );
+        if comb && !d.static_nets.contains(x as usize) {
+            comb_inputs(sir, d, c, &mut ins);
+            stack.extend(ins.iter().copied());
+            continue;
+        }
+        if comb {
+            continue;
+        }
+        if let Some(s) = ctx.leaf_source(x)
+            && !s.static_decl
+            && s.dom != SrcDom::NoDomain
+        {
+            doms.insert(dom_label(d, &s.dom));
+        }
+    }
+    doms.into_iter().collect()
 }
 
 fn analyze_dest(ctx: &Ctx, sc: &mut Scratch, c: u32) -> DestOut {
@@ -1063,70 +1260,7 @@ fn analyze_dest(ctx: &Ctx, sc: &mut Scratch, c: u32) -> DestOut {
         .max()
         .unwrap_or(2);
 
-    let mut crossing_srcs: Vec<(&Source, String, String)> = Vec::new();
-    for s in &cone.sources {
-        if s.dom == SrcDom::NoDomain {
-            out.nodom_ports.push(s.name.clone());
-            continue;
-        }
-        if let SrcDom::Unknown(b) = &s.dom
-            && !s.static_decl
-        {
-            out.bb_cells.push((b.clone(), s.cell));
-        }
-        let (a, i2) = ctx.relate(&s.dom, &dest_clocks);
-        match a {
-            Some((sclk, dclk)) => {
-                if s.static_decl {
-                    let (gid, _) =
-                        group_id(&s.name, &dest, &dom_label(d, &s.dom), &ddom, "CDC-Q01");
-                    out.findings.push(Finding {
-                        diag: Diag::info(
-                            "CDC-Q01",
-                            sir.cell_loc(c),
-                            format!(
-                                "crossing from quasi-static '{}' to '{}' (user assumption)",
-                                s.name, dest
-                            ),
-                        )
-                        .with_objects(vec![s.name.clone(), dest.clone()]),
-                        group: Some(gid),
-                        waiver: None,
-                    });
-                    out.crossings.push(Crossing {
-                        source: s.name.clone(),
-                        dest: dest.clone(),
-                        source_clock: sclk,
-                        dest_clock: dclk,
-                        verdict: "ASSUMED",
-                        scheme: None,
-                        stages: 0,
-                        rule: "CDC-Q01",
-                        group: gid,
-                        template: None,
-                    });
-                } else {
-                    crossing_srcs.push((s, sclk, dclk));
-                }
-            }
-            None if i2 => {
-                out.findings.push(Finding {
-                    diag: Diag::info(
-                        "CLK-I02",
-                        sir.cell_loc(c),
-                        format!(
-                            "data path between synchronous clocks of different ratio: '{}' -> '{}'",
-                            s.name, dest
-                        ),
-                    )
-                    .with_objects(vec![s.name.clone(), dest.clone()]),
-                    group: None,
-                    waiver: None,
-                });
-            }
-            None => {}
-        }
-    }
+    let crossing_srcs = classify_sources(ctx, &cone, &dest_clocks, &dest, &ddom, c, &mut out);
     if crossing_srcs.is_empty() {
         return out;
     }
@@ -1191,6 +1325,7 @@ fn analyze_dest(ctx: &Ctx, sc: &mut Scratch, c: u32) -> DestOut {
         comb_proven,
         hazard,
         rule_idx: usize::MAX,
+        dest_port: false,
     };
     let sdoms: Vec<String> = domains.iter().map(|sd| dom_label(d, sd)).collect();
 
@@ -1990,6 +2125,61 @@ pub fn analyze(sir: &Sir, d: &Domains, threads: usize) -> CdcResult {
         },
     );
 
+    // output ports: declared ones are destinations in their domain; once
+    // one is declared, an undeclared one driven from a domain is INP-W03
+    if !d.out_domain.is_empty() {
+        let mut sc = Scratch {
+            matcher: Matcher::new(scheme::builtin()),
+            marks: marks::ConeMarks::new(),
+        };
+        for (pname, pc, pn) in &sir.ports {
+            if sir.cells[*pc as usize].kind != CellKind::OutPort {
+                continue;
+            }
+            if let Some(ks) = d.out_domain.get(pc) {
+                let o = analyze_out_port(ctx, &mut sc, pname, *pc, *pn, ks);
+                res.findings.extend(o.findings);
+                res.crossings.extend(o.crossings);
+                nodom.extend(o.nodom_ports);
+                for (b, c) in o.bb_cells {
+                    bbs.entry(b).or_insert(c);
+                }
+                continue;
+            }
+            // a forwarded clock or a constant is not data
+            if d.consts[*pn as usize].is_some()
+                || (!d.net_clocks[*pn as usize].is_empty()
+                    && sir
+                        .driver_cell(*pn)
+                        .is_none_or(|c| !sir.cells[c as usize].kind.is_sequential()))
+            {
+                continue;
+            }
+            let doms = out_port_domains(ctx, *pn);
+            if doms.is_empty() {
+                continue;
+            }
+            res.findings.push(Finding {
+                diag: Diag::warning(
+                    "INP-W03",
+                    sir.cell_loc(*pc),
+                    format!(
+                        "output port '{pname}' has no domain and is driven from {} ({}) while other outputs are declared",
+                        if doms.len() == 1 {
+                            "one domain".to_string()
+                        } else {
+                            format!("{} domains", doms.len())
+                        },
+                        doms.join(", ")
+                    ),
+                )
+                .with_objects(vec![pname.clone()]),
+                group: None,
+                waiver: None,
+            });
+        }
+    }
+
     // gray-coded buses: clean NFF crossings grouped by (source vector, dest vector, domains)
     let mut buses: BTreeMap<(String, String, String), Vec<BusBit>> = BTreeMap::new();
     for t in tails.iter().filter(|t| t.clean) {
@@ -2130,6 +2320,7 @@ pub fn analyze(sir: &Sir, d: &Domains, threads: usize) -> CdcResult {
                         rule: "CDC-S07",
                         group: g,
                         template: Some(Template::Fifo),
+                        dest_port: false,
                     });
                 }
             }

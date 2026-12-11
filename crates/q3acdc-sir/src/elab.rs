@@ -1177,12 +1177,26 @@ impl<'a> B<'a> {
     ) {
         self.mark_instance_hierarchical(&model.module);
         let (e, w, i) = model.summary;
+        let outs: Vec<String> = model
+            .ports
+            .iter()
+            .filter(|p| !p.clocks.is_empty())
+            .map(|p| format!("{} ({})", p.name, p.clocks.join(", ")))
+            .collect();
+        let outs = if outs.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; output domains declared by the block: {}",
+                outs.join(", ")
+            )
+        };
         self.diags.push(
             Diag::info(
                 "MODEL-I01",
                 loc,
                 format!(
-                    "instance '{iname}' of '{}' analyzed through its block model (interface logic only; the block's own run: {e} error(s), {w} warning(s), {i} info)",
+                    "instance '{iname}' of '{}' analyzed through its block model (interface logic only; the block's own run: {e} error(s), {w} warning(s), {i} info){outs}",
                     model.module
                 ),
             )

@@ -121,6 +121,20 @@ pub struct InputDomain {
     pub from_delay: bool,
 }
 
+/// Domain of an output port: the clock that captures it outside the design.
+#[derive(Clone, Debug)]
+pub struct OutputDomain {
+    pub clock: String,
+    pub obj: Obj,
+    pub loc: Loc,
+    /// Derived from `set_output_delay -clock` (an explicit
+    /// `q3_cdc_output_domain` wins).
+    pub from_delay: bool,
+    /// The `set_output_delay` value in picoseconds (`None` for
+    /// `q3_cdc_output_domain`).
+    pub delay_ps: Option<i64>,
+}
+
 #[derive(Clone, Debug)]
 pub struct SyncCellDecl {
     pub cell: String,
@@ -218,6 +232,7 @@ pub struct Constraints {
     pub case_analysis: Vec<CaseAnalysis>,
     pub statics: Vec<StaticDecl>,
     pub input_domains: Vec<InputDomain>,
+    pub output_domains: Vec<OutputDomain>,
     pub sync_cells: Vec<SyncCellDecl>,
     pub min_stages: Vec<MinStages>,
     pub waivers: Vec<Waiver>,

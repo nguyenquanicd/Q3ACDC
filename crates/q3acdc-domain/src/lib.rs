@@ -92,6 +92,10 @@ pub struct Domains {
     rel: Vec<Rel>,
     rel_reason: Vec<&'static str>,
     pub port_domain: BTreeMap<u32, PortDomain>,
+    /// Output port cells with a declared domain (`set_output_delay -clock`,
+    /// `q3_cdc_output_domain`): cell -> capturing clocks, sorted. An explicit
+    /// `q3_cdc_output_domain` wins over output delays.
+    pub out_domain: BTreeMap<u32, Vec<u32>>,
     pub static_nets: BitSet,
     pub static_locs: Vec<(String, Loc)>,
     pub reset_domains: Vec<ResetDomain>,
@@ -774,6 +778,35 @@ pub fn infer(sir: &Sir, cons: &Constraints, opt: &Options) -> Domains {
         port_domain.insert(*cell, dom);
     }
 
+    // output port domains
+    let mut out_domain: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    if !cons.output_domains.is_empty() {
+        for (name, cell, _) in &sir.ports {
+            if { sir.cells[*cell as usize].kind } != CellKind::OutPort {
+                continue;
+            }
+            let on_port =
+                |d: &&q3acdc_sdc::OutputDomain| d.obj.kind == ObjKind::Port && &d.obj.name == name;
+            let explicit = cons
+                .output_domains
+                .iter()
+                .filter(on_port)
+                .any(|d| !d.from_delay);
+            let mut ks: Vec<u32> = cons
+                .output_domains
+                .iter()
+                .filter(on_port)
+                .filter(|d| d.from_delay != explicit)
+                .filter_map(|d| idx(&d.clock).map(|k| k as u32))
+                .collect();
+            ks.sort();
+            ks.dedup();
+            if !ks.is_empty() {
+                out_domain.insert(*cell, ks);
+            }
+        }
+    }
+
     // quasi-static
     let mut static_nets = BitSet::new(nn);
     let mut static_locs = Vec::new();
@@ -894,6 +927,7 @@ pub fn infer(sir: &Sir, cons: &Constraints, opt: &Options) -> Domains {
         rel,
         rel_reason,
         port_domain,
+        out_domain,
         static_nets,
         static_locs,
         reset_domains,

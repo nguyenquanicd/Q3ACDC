@@ -1,0 +1,4 @@
+{ "exit_code": 1, "crossings": 2, "groups": 1, "findings": [
+  {"rule": "CDC-U01", "objects": ["u_blk.b_r[0]", "qb[0]"]},
+  {"rule": "CDC-U01", "objects": ["u_blk.b_r[1]", "qb[1]"]},
+  {"rule": "MODEL-I01", "objects": ["u_blk"]} ] }

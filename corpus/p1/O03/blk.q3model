@@ -1,0 +1,20 @@
+q3acdc-model 1
+module	blk
+summary	0	0	2
+port	clk_a	in	0
+port	clk_b	in	1
+port	din_a	in	2
+port	din_b	in	3
+port	q_a	out	4	A
+port	q_b	out	5 6	B
+net	0	blk/blk.sv:2:13	clk_a	=
+net	1	blk/blk.sv:2:32	clk_b	=
+net	2	blk/blk.sv:2:51	din_a	=
+net	3	blk/blk.sv:2:70	din_b	=
+net	4	blk/blk.sv:3:13	a_r	=	q_a	=
+net	5	blk/blk.sv:3:31	b_r[1]	=	q_b[1]	=
+net	6	blk/blk.sv:3:31	b_r[0]	=	q_b[0]	=
+cell	flop:pos	a_r	=	q3_dff	0	blk/blk.sv:5:3	clk:0:CK	d:2:D	q:4:Q
+cell	flop:pos	b_r[0]	=	q3_dff	0	blk/blk.sv:7:3	clk:1:CK	d:3:D	q:6:Q
+cell	flop:pos	b_r[1]	=	q3_dff	0	blk/blk.sv:7:3	clk:1:CK	d:6:D	q:5:Q
+end

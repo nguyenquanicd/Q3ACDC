@@ -790,12 +790,11 @@ impl Interp<'_> {
                         }
                     };
                     if name == "all_outputs" {
-                        self.not_available(
-                            line,
-                            "all_outputs -clock: output delays are not recorded; no port selected"
-                                .into(),
-                        );
-                        c.0.clear();
+                        let doms = &self.cons.output_domains;
+                        c.0.retain(|p| {
+                            doms.iter()
+                                .any(|d| d.from_delay && &d.obj == p && names.contains(&d.clock))
+                        });
                     } else {
                         let doms = &self.cons.input_domains;
                         c.0.retain(|p| {
@@ -1194,6 +1193,31 @@ set dp [get_object_name [all_registers -clock ca -data_pins -output_pins]]
         assert_eq!(v(&it, "y"), "1");
         let it = run("all_clocks extra\n");
         assert_eq!(rules(&it), vec![("SDC-E01", 1)]);
+    }
+
+    #[test]
+    fn all_outputs_by_clock() {
+        let it = run(r#"
+create_clock -name ca -period 10 [get_ports clk_a]
+create_clock -name cb -period 4 [get_ports clk_b]
+set_units -time ps
+set_output_delay -clock cb -max 1500 [get_ports dout]
+set_output_delay -clock ca -add_delay 200 [get_ports bidir]
+q3_cdc_output_domain -clock ca [get_ports dout]
+set ob [get_object_name [all_outputs -clock cb]]
+set oa [get_object_name [all_outputs -clock ca]]
+set oab [get_object_name [all_outputs -clock {ca cb}]]
+"#);
+        assert_eq!(rules(&it), vec![]);
+        // q3_cdc_output_domain is not an output delay: dout stays in cb
+        assert_eq!(v(&it, "ob"), "dout");
+        assert_eq!(v(&it, "oa"), "bidir");
+        assert_eq!(v(&it, "oab"), "bidir dout");
+        let d = &it.cons.output_domains;
+        assert_eq!(d.len(), 3);
+        assert_eq!((d[0].clock.as_str(), d[0].delay_ps), ("cb", Some(1500)));
+        assert_eq!((d[1].clock.as_str(), d[1].delay_ps), ("ca", Some(200)));
+        assert!(d[0].from_delay && !d[2].from_delay && d[2].delay_ps.is_none());
     }
 
     #[test]

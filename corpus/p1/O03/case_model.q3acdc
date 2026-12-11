@@ -1,0 +1,5 @@
+q3acdc 1
+top "top"
+rtl "top.sv"
+model "blk.q3model"
+sdc "top.sdc"

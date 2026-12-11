@@ -104,6 +104,22 @@ pub fn block_model(
         count(Severity::Info),
     );
     let mut bm = q3acdc_sir::blockmodel::extract(sir, summary);
+    // declared output domains, by port (all bits together)
+    if let Some(dom) = o.dom.as_ref() {
+        for (&pc, ks) in &dom.out_domain {
+            let bit = sir.cell_name(pc);
+            let base = match (bit.ends_with(']'), bit.rfind('[')) {
+                (true, Some(i)) => &bit[..i],
+                _ => bit,
+            };
+            if let Some(p) = bm.ports.iter_mut().find(|p| p.name == base) {
+                p.clocks
+                    .extend(ks.iter().map(|&k| dom.clocks[k as usize].name.clone()));
+                p.clocks.sort();
+                p.clocks.dedup();
+            }
+        }
+    }
     // locations: relative to the block manifest -> relative to the model file
     let mdir = manifest.parent().unwrap_or(Path::new("."));
     let odir = match out.parent() {

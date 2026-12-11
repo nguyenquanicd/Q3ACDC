@@ -207,6 +207,21 @@ fn oracle_pairs(sir: &Sir, d: &Domains) -> Pairs {
             }
         }
     }
+    // output ports with a declared domain are destinations in that domain
+    for (pname, pc, pn) in &sir.ports {
+        let Some(dest) = d.out_domain.get(pc) else {
+            continue;
+        };
+        let mut found = Vec::new();
+        o.on_path[*pn as usize] = true;
+        o.paths(*pn, &mut found);
+        o.on_path[*pn as usize] = false;
+        for (s, leaf) in found {
+            if o.crosses(&leaf, dest) {
+                out.insert((s, pname.clone()));
+            }
+        }
+    }
     out
 }
 
