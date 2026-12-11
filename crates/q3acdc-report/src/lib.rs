@@ -126,7 +126,7 @@ pub const RULES: &[(&str, Severity, &str)] = &[
     (
         "SDC-V05",
         Severity::Warning,
-        "Multicycle path on a data-hold crossing shorter than the qualifier synchronizer latency",
+        "Multicycle path on a data-hold crossing longer than the qualifier synchronizer latency",
     ),
     (
         "SDC-V06",

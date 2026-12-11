@@ -54,8 +54,11 @@
 //!   false path or an asynchronous clock group covers the same bit (both
 //!   take precedence over a max delay in STA).
 //! * SDC-V05: a multicycle (setup) path on a data-hold crossing whose
-//!   multiplier is smaller than the synchronizer latency of the capture's
-//!   qualifier (flops from the first stage to the qualifier).
+//!   multiplier is larger than the synchronizer latency of the capture's
+//!   qualifier (flops from the first stage to the qualifier). The data is
+//!   launched before the request and captured `latency` destination cycles
+//!   after the request reaches the first stage, so a larger multiplier lets
+//!   STA accept a data path longer than the time the data is really held.
 //! * SDC-V06: an exception that matches no path.
 
 use super::{
@@ -1144,7 +1147,7 @@ pub fn validate(sir: &Sir, d: &Domains, cons: &Constraints, res: &CdcResult) -> 
         }
     }
 
-    // V05: multicycle paths on data-hold crossings shorter than the qualifier latency
+    // V05: multicycle paths on data-hold crossings longer than the qualifier latency
     let latency: BTreeMap<u32, u32> = res.hold_latency.iter().copied().collect();
     for rx in &rxs {
         let ExcKind::Multicycle {
@@ -1163,14 +1166,15 @@ pub fn validate(sir: &Sir, d: &Domains, cons: &Constraints, res: &CdcResult) -> 
                 let Some(&lat) = latency.get(&dst.cell) else {
                     continue;
                 };
-                if mult < i64::from(lat) && v.covers(rx, &src, &dst) {
+                if mult > i64::from(lat) && v.covers(rx, &src, &dst) {
                     v.push(
                         Diag::warning(
                             "SDC-V05",
                             rx.x.loc,
                             format!(
                                 "set_multicycle_path {mult} on data-hold crossing '{}' -> '{}' is \
-                                 shorter than the {lat}-flop synchronizer latency of its qualifier",
+                                 longer than the {lat}-flop synchronizer latency of its qualifier: \
+                                 STA would accept a data path longer than the data is held",
                                 x.source, x.dest
                             ),
                         )
