@@ -1,6 +1,6 @@
 # IP abstraction for clock and reset domain crossing integration
 # (Accellera CDC 1.0, Tcl format, clause 6)
-# tool name q3acdc, tool version 0.1.0
+# tool name q3acdc, tool version 0.2.0
 # block analysis: 3 error(s), 2 warning(s), 4 info
 accellera_cdc::set_module -name ipb
 accellera_cdc::set_port -name clk_a \

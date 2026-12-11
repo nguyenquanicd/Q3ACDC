@@ -14,7 +14,7 @@ It reads RTL or gate-level netlists together with SDC constraints, and it keeps 
 
 | | |
 |---|---|
-| **Product** | Q3ACDC, version 0.1.0 |
+| **Product** | Q3ACDC, version 0.2.0 |
 | **Author** | **VLSI Technology (VLSIT)** |
 | **Repository** | `github.com/nguyenquanicd/Q3ACDC` (private) |
 | **License** | Proprietary (`LicenseRef-Q3ACDC-Proprietary`). © VLSIT. All rights reserved. |

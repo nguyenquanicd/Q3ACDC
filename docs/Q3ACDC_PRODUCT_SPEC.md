@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Document | `docs/Q3ACDC_PRODUCT_SPEC.md` |
-| Product | Q3ACDC 0.1.0: clock domain crossing (CDC) and reset domain crossing (RDC) checker |
+| Product | Q3ACDC 0.2.0: clock domain crossing (CDC) and reset domain crossing (RDC) checker |
 | Author | VLSI Technology (VLSIT) |
 | Date | 2026-12-11 (updated for the fixes to the 2026-12-10 issue report) |
 | Status | Describes the implementation as built at the end of roadmap P4 (all milestones complete) |
