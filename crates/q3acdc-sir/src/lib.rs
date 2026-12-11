@@ -7,6 +7,7 @@ pub mod elab;
 pub mod index;
 pub mod model;
 pub mod names;
+mod sdcdb;
 
 pub use blockmodel::BlockModel;
 pub use elab::{ElabInput, elaborate, elaborate_consuming, elaborate_streaming};

@@ -138,6 +138,11 @@ pub const RULES: &[(&str, Severity, &str)] = &[
         Severity::Info,
         "Clock-to-clock false path in one direction only",
     ),
+    (
+        "SDC-I02",
+        Severity::Info,
+        "set_case_analysis rising/falling treated as a constant",
+    ),
     ("CON-E01", Severity::Error, "Invalid q3_cdc_* command"),
     ("CON-W01", Severity::Warning, "Waiver matches no finding"),
     (

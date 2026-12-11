@@ -101,11 +101,11 @@ impl Interp<'_> {
                 }
             }
             "set_max_delay" => ExcKind::MaxDelay {
-                delay_ps: (v.unwrap_or(0.0) * 1000.0).round() as i64,
+                delay_ps: (v.unwrap_or(0.0) * self.time_unit_ps).round() as i64,
                 datapath_only: has("-datapath_only"),
             },
             "set_min_delay" => ExcKind::MinDelay {
-                delay_ps: (v.unwrap_or(0.0) * 1000.0).round() as i64,
+                delay_ps: (v.unwrap_or(0.0) * self.time_unit_ps).round() as i64,
             },
             _ => {
                 let m = v.unwrap_or(0.0);
@@ -299,6 +299,24 @@ mod tests {
         );
         assert_eq!(x[1].clock_pair(), Some((vec!["B"], vec!["A"])));
         assert_eq!(x[1].command(), "set_false_path");
+    }
+
+    #[test]
+    fn delays_follow_set_units() {
+        let it = run(
+            SdcMode::Strict,
+            "set_units -time ps\nset_max_delay 350 -datapath_only -to B\nset_min_delay -20 -to B\n",
+        );
+        assert_eq!(rules(&it), vec![]);
+        let x = &it.cons.exceptions;
+        assert_eq!(
+            x[0].kind,
+            ExcKind::MaxDelay {
+                delay_ps: 350,
+                datapath_only: true
+            }
+        );
+        assert_eq!(x[1].kind, ExcKind::MinDelay { delay_ps: -20 });
     }
 
     #[test]

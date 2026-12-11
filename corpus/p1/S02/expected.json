@@ -1,0 +1,6 @@
+{ "exit_code": 0, "crossings": 1, "groups": 1, "check_rules": ["CLK-I01", "SDC-I02"], "findings": [
+  { "rule": "CLK-I01", "objects": ["core"], "loc": "c.sdc:28:1" },
+  { "rule": "CLK-I01", "objects": ["io"], "loc": "c.sdc:28:1" },
+  { "rule": "CDC-S01", "objects": ["core_r[0]", "u_sync.m"] },
+  { "rule": "RDC-A01", "objects": ["rst_n", "core"], "loc": "t.sv:25:3" },
+  { "rule": "SDC-I02", "objects": [], "loc": "c.sdc:71:1" } ] }

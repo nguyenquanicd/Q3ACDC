@@ -7,6 +7,7 @@ pub mod expr;
 pub mod interp;
 pub mod ipxact;
 pub mod list;
+pub mod regex;
 
 pub use cons::*;
 pub use interp::{Interp, ObjectDb, SdcMode};

@@ -251,6 +251,12 @@ struct B<'a> {
     /// Every instance, as a set bit over `cell_names` indexes (an instance
     /// shares its name with its cell).
     instances: Vec<u64>,
+    /// Types of the instances whose type is not that of their own cell (see
+    /// `Sir::instance_refs`), by `cell_names` index.
+    instance_refs: Vec<(u32, u32)>,
+    instance_types: Interner,
+    /// The instance being built (`cell_names` index), until it is recorded.
+    cur_inst: u32,
     sdc_cells: HashMap<String, String>,
     const_net: [Option<u32>; 2],
     diags: Vec<Diag>,
@@ -398,6 +404,9 @@ fn elaborate_with<'a>(
         ports: Vec::new(),
         inst_pins: Vec::new(),
         instances: Vec::new(),
+        instance_refs: Vec::new(),
+        instance_types: Interner::default(),
+        cur_inst: NONE,
         sdc_cells: HashMap::default(),
         const_net: [None, None],
         diags: Vec::new(),
@@ -1093,6 +1102,38 @@ impl<'a> B<'a> {
         }
     }
 
+    /// The instance being built is a module instance or a block model of
+    /// type `ty`: record it (for the SDC `ref_name` and `is_hierarchical`
+    /// attributes). Called before its contents are built.
+    fn mark_instance_hierarchical(&mut self, ty: &str) {
+        if self.cur_inst != NONE {
+            let r = self.instance_types.intern(ty).raw();
+            self.instance_refs.push((self.cur_inst, r | INSTANCE_HIER));
+            self.cur_inst = NONE;
+        }
+    }
+
+    /// After a leaf instance `id` of type `ty` is built: record its type only
+    /// when its own cell (the first cell built, named like the instance) does
+    /// not have that type, so most designs store nothing.
+    fn finish_instance_ref(&mut self, id: u32, first_cell: usize, ty: &str) {
+        if self.instance_refs.last().is_some_and(|e| e.0 == id) {
+            return;
+        }
+        let own = self.cells.get(first_cell).is_some_and(|c| {
+            let lay = (c.lay & !(1 << 31)) as usize;
+            c.name.0 == id
+                && self
+                    .syms
+                    .find(ty)
+                    .is_some_and(|y| self.layouts.list.get(lay).is_some_and(|l| l.ty == y))
+        });
+        if !own {
+            let r = self.instance_types.intern(ty).raw();
+            self.instance_refs.push((id, r));
+        }
+    }
+
     /// Name one instance element and build it.
     fn instance_element<'i>(
         &mut self,
@@ -1110,6 +1151,8 @@ impl<'a> B<'a> {
         // instances are listed in pre-order (before those of a submodule)
         let id = self.cell_names.push(&iname);
         mark_bit(&mut self.instances, id);
+        self.cur_inst = id;
+        let first_cell = self.cells.len();
         if pi == ps {
             self.leaf_or_module(inst, &iname, &iname, ec);
         } else {
@@ -1119,6 +1162,7 @@ impl<'a> B<'a> {
             }
             self.leaf_or_module(inst, &iname, &sname, ec);
         }
+        self.finish_instance_ref(id, first_cell, inst.type_name.as_str());
         self.name_buf = iname;
     }
 
@@ -1131,6 +1175,7 @@ impl<'a> B<'a> {
         conns: &[Conn<'_>],
         loc: Loc,
     ) {
+        self.mark_instance_hierarchical(&model.module);
         let (e, w, i) = model.summary;
         self.diags.push(
             Diag::info(
@@ -1320,6 +1365,7 @@ impl<'a> B<'a> {
                     bind.insert(pin.to_string(), v);
                 }
             }
+            self.mark_instance_hierarchical(ty);
             self.stack.push(ty.to_string());
             self.inst_module(m, &format!("{iname}."), &format!("{sname}/"), Some(&bind));
             self.stack.pop();
@@ -2160,6 +2206,9 @@ impl<'a> B<'a> {
         sir.load_pins = load_pins;
         sir.instance_bits = std::mem::take(&mut self.instances);
         sir.instance_bits.shrink_to_fit();
+        sir.instance_refs = std::mem::take(&mut self.instance_refs);
+        sir.instance_refs.shrink_to_fit();
+        sir.instance_types = std::mem::take(&mut self.instance_types);
         sir.index_pins();
         sir.sdc_cells = std::mem::take(&mut self.sdc_cells);
         sir
