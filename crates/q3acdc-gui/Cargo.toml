@@ -5,7 +5,7 @@
 
 [package]
 name = "q3acdc-gui"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "LicenseRef-Q3ACDC-Proprietary"
 publish = false

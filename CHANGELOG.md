@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — 2026-12-11
 
 RTL front end, the four phases of `docs/FRONTEND_IMPROVEMENT_PLAN.md` (corpus cases F12–F16):
 - Assignment patterns in every form: index keys `'{0: a}`, replication `'{N{a}}`, struct member names, type keys and `default`, with per-slot element width; whole-memory assignment such as `mem <= '{default: '0};`.

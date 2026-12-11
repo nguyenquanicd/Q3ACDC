@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Phases 1–4 implemented (2026-12-11), not yet released |
+| Status | Phases 1–4 implemented, released in 0.3.0 (2026-12-11) |
 | Date | 2026-12-11 |
 | Scope | `crates/q3acdc-hdl` (parser and lowering), with small follow-ups in `q3acdc-cdc` and the GUI |
 
