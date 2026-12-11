@@ -9,6 +9,9 @@ pub use crate::names::{Interner, Names, Sym};
 
 pub const NONE: u32 = u32::MAX;
 
+/// Flag bit in `Sir::instance_refs`: a hierarchical instance.
+pub const INSTANCE_HIER: u32 = 1 << 31;
+
 /// A pin or cell-type name: borrowed for primitives, owned otherwise.
 pub type Name = std::borrow::Cow<'static, str>;
 
@@ -246,6 +249,15 @@ pub struct Sir {
     /// bit `i` is set when `cell_names` entry `i` names an instance (entries
     /// are pushed in pre-order). Read with `instance_names`.
     pub(crate) instance_bits: Vec<u64>,
+    /// `(cell_names index, type)` of the instances whose type is not the
+    /// type of their own cell, sorted: module instances and block models
+    /// (bit 31 of the type, [`INSTANCE_HIER`], set) and lowered Liberty cells.
+    /// The type is a `Sym` of `instance_types`.
+    pub(crate) instance_refs: Vec<(u32, u32)>,
+    pub(crate) instance_types: Interner,
+    /// Instance name -> `cell_names` index (the instances, and the index);
+    /// built on the first SDC attribute query that needs it.
+    pub(crate) instance_index: std::sync::OnceLock<(Vec<u32>, crate::index::NameIndex)>,
     // ---- internal name -> SDC-form name (`/` hierarchy), stored only when
     // the two differ (hierarchical objects); flat names cost nothing ----
     pub sdc_cells: HashMap<String, String>,
@@ -619,6 +631,22 @@ impl ObjectDb for Sir {
             hier,
         )
     }
+    fn attribute(&self, obj: &q3acdc_sdc::Obj, attr: &str) -> Option<String> {
+        self.sdc_attribute(obj, attr)
+    }
+    fn of_objects(&self, obj: &q3acdc_sdc::Obj, to: q3acdc_sdc::ObjKind) -> Option<Vec<String>> {
+        self.sdc_of_objects(obj, to)
+    }
+    fn registers(&self) -> Option<Vec<q3acdc_sdc::Register>> {
+        Some(self.sdc_registers())
+    }
+    fn registers_clocked_by(
+        &self,
+        targets: &[q3acdc_sdc::Obj],
+        stops: &[q3acdc_sdc::Obj],
+    ) -> Option<Vec<String>> {
+        Some(self.sdc_registers_clocked_by(targets, stops))
+    }
 }
 
 impl Sir {
@@ -666,7 +694,10 @@ impl Sir {
                         .map(|k| k.capacity())
                         .sum::<usize>(),
             ),
-            ("instances", self.instance_bits.capacity() * 8),
+            (
+                "instances",
+                self.instance_bits.capacity() * 8 + self.instance_refs.capacity() * 8,
+            ),
             (
                 "sdc_maps",
                 [&self.sdc_cells, &self.sdc_nets, &self.sdc_pins]

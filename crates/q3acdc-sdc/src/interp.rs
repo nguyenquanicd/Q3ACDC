@@ -11,6 +11,11 @@ use std::collections::BTreeMap;
 type Opts = BTreeMap<String, Vec<String>>;
 use std::sync::Arc;
 
+#[path = "coll.rs"]
+mod coll;
+#[path = "tclcmd.rs"]
+mod tclcmd;
+
 /// Design object lookup. Patterns use SDC form (`/` hierarchy separator).
 /// Implementations return internal names (see [`Obj`]) in a deterministic order.
 pub trait ObjectDb {
@@ -18,6 +23,29 @@ pub trait ObjectDb {
     fn cells(&self, pattern: &str, hierarchical: bool) -> Vec<String>;
     fn pins(&self, pattern: &str, hierarchical: bool) -> Vec<String>;
     fn nets(&self, pattern: &str, hierarchical: bool) -> Vec<String>;
+    /// Attribute `attr` of design object `obj` (internal name) as text, for
+    /// `-filter`, `filter_collection` and `get_attribute`. `None`: the design
+    /// does not provide this attribute for this object.
+    fn attribute(&self, _obj: &Obj, _attr: &str) -> Option<String> {
+        None
+    }
+    /// `-of_objects`: internal names of the objects of kind `to` connected to
+    /// `obj`, in a deterministic order. `None`: the relation is not available.
+    fn of_objects(&self, _obj: &Obj, _to: ObjKind) -> Option<Vec<String>> {
+        None
+    }
+    /// Every sequential element (`all_registers`), in a deterministic order.
+    /// `None`: not available.
+    fn registers(&self) -> Option<Vec<Register>> {
+        None
+    }
+    /// Registers (internal cell names) whose clock pin is reached backwards
+    /// from one of `targets` through buffers, inverters, gates, muxes and clock
+    /// gates, without passing through one of `stops` (the other clocks'
+    /// sources). `None`: not available.
+    fn registers_clocked_by(&self, _targets: &[Obj], _stops: &[Obj]) -> Option<Vec<String>> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,7 +71,6 @@ const IGNORED: &[&str] = &[
     "set_max_transition",
     "set_max_fanout",
     "set_max_capacitance",
-    "set_units",
     "set_operating_conditions",
     "set_wire_load_model",
     "set_wire_load_mode",
@@ -83,7 +110,11 @@ const SDC_CMDS: &[&str] = &[
 ];
 
 fn is_builtin(name: &str) -> bool {
-    TCL_CMDS.contains(&name) || SDC_CMDS.contains(&name) || IGNORED.contains(&name)
+    TCL_CMDS.contains(&name)
+        || SDC_CMDS.contains(&name)
+        || IGNORED.contains(&name)
+        || tclcmd::TCL_CMDS_B.contains(&name)
+        || coll::COLL_CMDS.contains(&name)
 }
 
 /// Maximum number of commands evaluated by one interpreter (all files together).
@@ -96,6 +127,10 @@ enum Flow {
     Error(Diag),
     /// `return ?value?`: ends the innermost proc call (or, at file level, the file).
     Return(String),
+    /// `break` at this line: ends the innermost loop.
+    Break(u32),
+    /// `continue` at this line: ends this iteration of the innermost loop.
+    Continue(u32),
 }
 
 type TR = Result<String, Flow>;
@@ -129,6 +164,12 @@ pub struct Interp<'a> {
     file: q3acdc_text::FileName,
     depth: u32,
     steps: u64,
+    /// Picoseconds per time unit of periods and delays (`set_units -time`; ns by default).
+    time_unit_ps: f64,
+    /// Diagnostics already seen, and how many of `diags` were checked: a
+    /// loop repeating a diagnostic records it once (see `tclcmd::tick`).
+    diag_seen: std::collections::HashSet<(&'static str, Vec<String>, Loc, String)>,
+    diag_mark: usize,
 }
 
 impl<'a> Interp<'a> {
@@ -143,6 +184,9 @@ impl<'a> Interp<'a> {
             file: Default::default(),
             depth: 0,
             steps: 0,
+            time_unit_ps: 1000.0,
+            diag_seen: Default::default(),
+            diag_mark: 0,
         }
     }
 
@@ -155,6 +199,10 @@ impl<'a> Interp<'a> {
         self.frames.truncate(1);
         match self.eval(src, 1) {
             Err(Flow::Error(d)) => self.diags.push(d),
+            Err(f @ (Flow::Break(_) | Flow::Continue(_))) => {
+                let d = self.loop_control_error(f);
+                self.diags.push(d);
+            }
             Ok(_) | Err(Flow::Return(_)) => {}
         }
         self.frames.truncate(1);
@@ -173,6 +221,11 @@ impl<'a> Interp<'a> {
     /// Follow `upvar`/`global` links from variable `name` in frame `frame` to the
     /// slot that holds (or would hold) its value. `::name` is the global `name`.
     fn resolve_in(&self, frame: usize, name: &str) -> (usize, String) {
+        // an array element `a(key)`: resolve the array name, keep the key
+        if let Some((base, key)) = tclcmd::split_element(name) {
+            let (f, n) = self.resolve_in(frame, base);
+            return (f, format!("{n}({key})"));
+        }
         let (mut f, mut n) = match name.strip_prefix("::") {
             Some(g) => (0, g.to_string()),
             None => (frame, name.to_string()),
@@ -212,6 +265,8 @@ impl<'a> Interp<'a> {
         let (f, n) = self.resolve_in(self.top(), name);
         if let Some(Var::Val(_)) = self.frames[f].get(&n) {
             self.frames[f].remove(&n);
+        } else {
+            self.unset_array(f, &n);
         }
     }
 
@@ -288,7 +343,13 @@ impl<'a> Interp<'a> {
             let st = *i;
             while *i < c.len() && depth > 0 {
                 match c[*i] {
-                    '\\' => *i += 1,
+                    '\\' => {
+                        // an escaped newline still ends a line
+                        if c.get(*i + 1) == Some(&'\n') {
+                            *line += 1;
+                        }
+                        *i += 1
+                    }
                     '{' => depth += 1,
                     '}' => depth -= 1,
                     '\n' => *line += 1,
@@ -356,7 +417,8 @@ impl<'a> Interp<'a> {
                         {
                             *i += 1;
                         }
-                        c[st..*i].iter().collect()
+                        let n: String = c[st..*i].iter().collect();
+                        self.element_name(n, c, i, line)?
                     };
                     if name.is_empty() {
                         out.push('$');
@@ -379,7 +441,12 @@ impl<'a> Interp<'a> {
                     let cl = *line;
                     while *i < c.len() && depth > 0 {
                         match c[*i] {
-                            '\\' => *i += 1,
+                            '\\' => {
+                                if c.get(*i + 1) == Some(&'\n') {
+                                    *line += 1;
+                                }
+                                *i += 1
+                            }
                             '[' => depth += 1,
                             ']' => depth -= 1,
                             '\n' => *line += 1,
@@ -454,20 +521,7 @@ impl<'a> Interp<'a> {
                     .map_err(|e| self.syntax(line, e))
             }
             "if" => self.cmd_if(&args, &arg_lines, line),
-            "foreach" => {
-                if args.len() != 3 {
-                    return Err(self.syntax(
-                        line,
-                        "wrong # args: should be \"foreach varName list body\"",
-                    ));
-                }
-                let items = list::split(&args[1]).map_err(|e| self.syntax(line, e))?;
-                for it in items {
-                    self.set_var(&args[0], it);
-                    self.eval(&args[2], arg_lines[2])?;
-                }
-                Ok(String::new())
-            }
+            "foreach" => self.cmd_foreach(&args, &arg_lines, line),
             "list" => Ok(list::join(&args)),
             "concat" => Ok(args
                 .iter()
@@ -523,8 +577,10 @@ impl<'a> Interp<'a> {
                 )),
             },
             "get_ports" | "get_pins" | "get_nets" | "get_cells" | "get_clocks" => {
-                self.cmd_get(&name, &args, line)
+                self.cmd_get_ext(&name, &args, line)
             }
+            n if tclcmd::TCL_CMDS_B.contains(&n) => self.tcl_command(n, &args, &arg_lines, line),
+            n if coll::COLL_CMDS.contains(&n) => self.coll_command(n, &args, &arg_lines, line),
             "create_clock" => self.guard(line, |s| s.cmd_create_clock(&args, line)),
             "create_generated_clock" => self.guard(line, |s| s.cmd_generated_clock(&args, line)),
             "set_clock_groups" => self.guard(line, |s| s.cmd_clock_groups(&args, line)),
@@ -644,7 +700,12 @@ impl<'a> Interp<'a> {
         }
         self.frames.push(frame);
         let caller_file = std::mem::replace(&mut self.file, p.file);
-        let r = self.eval(&p.body, p.line);
+        let r = match self.eval(&p.body, p.line) {
+            Err(f @ (Flow::Break(_) | Flow::Continue(_))) => {
+                Err(Flow::Error(self.loop_control_error(f)))
+            }
+            other => other,
+        };
         self.file = caller_file;
         self.frames.pop();
         match r {
@@ -725,6 +786,8 @@ impl<'a> Interp<'a> {
                     .iter()
                     .chain(SDC_CMDS)
                     .chain(IGNORED)
+                    .chain(tclcmd::TCL_CMDS_B)
+                    .chain(coll::COLL_CMDS)
                     .map(|s| s.to_string())
                     .chain(self.procs.keys().cloned())
                     .filter(|n| glob_match(p, n))
@@ -1047,7 +1110,7 @@ impl<'a> Interp<'a> {
         };
         self.add_clock(ClockDef {
             name,
-            period_ps: Some((p * 1000.0).round() as i64),
+            period_ps: Some((p * self.time_unit_ps).round() as i64),
             targets,
             generated: None,
             loc: self.loc(line),
@@ -1201,6 +1264,7 @@ impl<'a> Interp<'a> {
         let value = match args[0].as_str() {
             "0" | "zero" => false,
             "1" | "one" => true,
+            v @ ("rising" | "falling") => self.case_transition(v, line),
             v => {
                 return Err(Diag::error(
                     "SDC-E03",

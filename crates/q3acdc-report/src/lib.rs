@@ -103,6 +103,11 @@ pub const RULES: &[(&str, Severity, &str)] = &[
         Severity::Info,
         "Command ignored: no CDC effect in P0",
     ),
+    (
+        "SDC-I02",
+        Severity::Info,
+        "set_case_analysis rising/falling treated as a constant",
+    ),
     ("CON-E01", Severity::Error, "Invalid q3_cdc_* command"),
     ("CON-W01", Severity::Warning, "Waiver matches no finding"),
     (

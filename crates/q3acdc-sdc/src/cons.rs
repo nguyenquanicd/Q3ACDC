@@ -165,3 +165,16 @@ impl Constraints {
         self.clocks.iter().find(|c| c.name == name)
     }
 }
+
+/// A sequential element, as `all_registers` sees it (internal names).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Register {
+    /// The cell (internal name).
+    pub name: String,
+    /// Edge-triggered (flip-flop or synchronizer cell); `false` for a latch.
+    pub edge: bool,
+    /// Pins as `cell/PIN`.
+    pub clock_pins: Vec<String>,
+    pub data_pins: Vec<String>,
+    pub output_pins: Vec<String>,
+}
