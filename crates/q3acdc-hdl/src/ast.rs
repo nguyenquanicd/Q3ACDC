@@ -129,8 +129,9 @@ pub struct VarDecl {
     pub dir: Option<Dir>,
     pub signed: bool,
     pub range: Option<(Expr, Expr)>,
-    /// Unpacked dimension (memories): `[lo:hi]`.
-    pub array: Option<(Expr, Expr)>,
+    /// Unpacked dimensions (memories), outermost first: `[lo:hi]` each
+    /// (`[N]` = `[0:N-1]`); empty for a plain variable.
+    pub array: Vec<(Expr, Expr)>,
     pub init: Option<Expr>,
     /// SV data type; when set it gives the width (and `range` is unused).
     pub ty: Option<TypeSpec>,
@@ -141,8 +142,9 @@ pub struct VarDecl {
 pub struct ParamDecl {
     pub name: String,
     pub range: Option<(Expr, Expr)>,
-    /// Unpacked dimension of a parameter array `P [lo:hi]` (`[N]` = `[0:N-1]`).
-    pub array: Option<(Expr, Expr)>,
+    /// Unpacked dimensions of a parameter array `P [lo:hi][..]` (`[N]` =
+    /// `[0:N-1]`), outermost first; empty for a scalar parameter.
+    pub array: Vec<(Expr, Expr)>,
     pub value: Expr,
     /// localparam: not overridable.
     pub local: bool,

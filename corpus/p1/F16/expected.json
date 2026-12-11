@@ -1,0 +1,11 @@
+{ "exit_code": 0, "crossings": 4, "groups": 1, "findings": [
+  {"rule": "CDC-F02", "objects": ["flag_a[0]", "u_sync.s1[0]"], "loc": "t.sv:8:3"},
+  {"rule": "CDC-F02", "objects": ["flag_a[1]", "u_sync.s1[1]"], "loc": "t.sv:8:3"},
+  {"rule": "CDC-R01", "objects": ["u_sync.q[0][0]", "u_sync.q[0][1]", "u_sync.q[1][0]", "u_sync.q[1][1]", "busy"], "loc": "t.sv:34:3"},
+  {"rule": "CDC-S01", "objects": ["flag_a[0][0]", "u_sync.s1[0][0]"]},
+  {"rule": "CDC-S01", "objects": ["flag_a[0][1]", "u_sync.s1[0][1]"]},
+  {"rule": "CDC-S01", "objects": ["flag_a[1][0]", "u_sync.s1[1][0]"]},
+  {"rule": "CDC-S01", "objects": ["flag_a[1][1]", "u_sync.s1[1][1]"]},
+  {"rule": "RDC-A01", "objects": ["rst_n", "clk_a"], "loc": "t.sv:30:3"},
+  {"rule": "RDC-A01", "objects": ["rst_n", "clk_b"], "loc": "t.sv:8:3"}
+] }

@@ -779,11 +779,7 @@ impl Parser {
                 }
             }
             let name = self.ident()?;
-            let array = if self.is_op("[") {
-                Some(self.udim()?)
-            } else {
-                None
-            };
+            let array = self.udims()?;
             m.port_order.push(name.clone());
             self.take_attrs(&name, &mut m.attrs);
             m.items.push(Item::Var(VarDecl {
@@ -847,6 +843,16 @@ impl Parser {
         Ok((a, b))
     }
 
+    /// The unpacked dimensions after a declared name, outermost first
+    /// (none: an empty list).
+    fn udims(&mut self) -> R<Vec<(Expr, Expr)>> {
+        let mut out = Vec::new();
+        while self.is_op("[") {
+            out.push(self.udim()?);
+        }
+        Ok(out)
+    }
+
     /// An unpacked dimension: `[lo:hi]`, or `[N]` meaning `[0:N-1]`
     /// (IEEE 1800-2017 §7.4.2).
     fn udim(&mut self) -> R<(Expr, Expr)> {
@@ -900,11 +906,7 @@ impl Parser {
         };
         let loc = self.loc();
         let name = self.ident()?;
-        let array = if self.is_op("[") {
-            Some(self.udim()?)
-        } else {
-            None
-        };
+        let array = self.udims()?;
         self.expect_op("=")?;
         let value = self.expr()?;
         Ok(ParamDecl {
@@ -1012,7 +1014,7 @@ impl Parser {
                         dir: None,
                         signed: false,
                         range: None,
-                        array: None,
+                        array: Vec::new(),
                         init: None,
                         ty: None,
                         loc: l,
@@ -1054,11 +1056,7 @@ impl Parser {
                 while self.eat_op(",") {
                     let loc = self.loc();
                     let name = self.ident()?;
-                    let array = if self.is_op("[") {
-                        Some(self.udim()?)
-                    } else {
-                        None
-                    };
+                    let array = self.udims()?;
                     self.expect_op("=")?;
                     let value = self.expr()?;
                     out.push(Item::Param(ParamDecl {
@@ -1262,11 +1260,7 @@ impl Parser {
         loop {
             let loc = self.loc();
             let name = self.ident()?;
-            let array = if self.is_op("[") {
-                Some(self.udim()?)
-            } else {
-                None
-            };
+            let array = self.udims()?;
             let init = if self.eat_op("=") {
                 Some(self.expr()?)
             } else {
@@ -1647,9 +1641,7 @@ impl Parser {
                         t = None;
                     }
                     let n = self.ident()?;
-                    if self.is_op("[") {
-                        return self.unsupported("unpacked array function argument");
-                    }
+                    let array = self.udims()?;
                     // default argument value
                     let init = if self.eat_op("=") {
                         Some(self.expr()?)
@@ -1662,7 +1654,7 @@ impl Parser {
                         dir: Some(dir),
                         signed,
                         range: r.clone(),
-                        array: None,
+                        array,
                         init,
                         ty: t.clone(),
                         loc: l,

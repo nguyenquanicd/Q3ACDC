@@ -1,7 +1,9 @@
 //! Tests of the front-end extensions after 0.2.0: keyed and replicated
 //! assignment patterns (phase 1), `while`/`do`/`repeat`/`forever` with
-//! `break`/`continue` (phase 2), and `output`/`inout`/`ref` arguments and
-//! tasks (phase 3). Functional checks evaluate the lowered gates.
+//! `break`/`continue` (phase 2), `output`/`inout`/`ref` arguments and
+//! tasks (phase 3), and multi-dimensional unpacked arrays with sub-arrays,
+//! array ports and array arguments (phase 4). Functional checks evaluate
+//! the lowered gates.
 
 use super::*;
 use q3acdc_netlist as nl;
@@ -654,14 +656,14 @@ fn p3_argument_errors() {
         assert_eq!(e[0].0, "HDL-E05", "{body}");
         assert!(e[0].1.contains(want), "{body}: {e:?}");
     }
-    // unpacked array arguments are not supported yet (phase 4)
+    // an unpacked array argument takes an array of the same shape (phase 4)
     let e = error_list(&wrap(
         "function automatic logic g(input logic m [4]); return m[0]; endfunction\n\
          always_comb o = {3'b0, g(a)};",
     ));
     assert_eq!(e.len(), 1, "{e:?}");
-    assert_eq!(e[0].0, "HDL-E02");
-    assert!(e[0].1.contains("unpacked array function argument"), "{e:?}");
+    assert_eq!(e[0].0, "HDL-E05");
+    assert!(e[0].1.contains("is an unpacked array [4]"), "{e:?}");
 }
 
 #[test]
@@ -706,4 +708,473 @@ fn parser_accepts_every_new_form() {
             ("f", false, vec![Some(Inout), Some(Output)]),
         ]
     );
+}
+
+// ---------------------------------------------------------------- phase 4
+
+#[test]
+fn p4_two_dimensional_reads_and_writes() {
+    // a constant index picks a word, a variable one builds a decoder over
+    // its dimension; the write has one guard per dimension
+    let m = clean(
+        "module t(input logic [1:0] i, input logic j, input logic [1:0] wi, input logic wj,\n\
+                  input logic [7:0] d, output logic [7:0] y, output logic [7:0] z,\n\
+                  output logic [7:0] u);\n\
+           logic [7:0] m [4][2];\n\
+           always_comb begin\n\
+             for (int a = 0; a < 4; a++)\n\
+               for (int b = 0; b < 2; b++) m[a][b] = 8'(a * 16 + b);\n\
+             m[wi][wj] = d;\n\
+           end\n\
+           assign y = m[i][j];\n\
+           assign z = m[2][1];\n\
+           assign u = m[i][1];\n\
+         endmodule\n",
+    );
+    for i in 0..4u64 {
+        for j in 0..2u64 {
+            for wi in 0..4u64 {
+                for wj in 0..2u64 {
+                    let ins = [
+                        ("i", 2, i),
+                        ("j", 1, j),
+                        ("wi", 2, wi),
+                        ("wj", 1, wj),
+                        ("d", 8, 0xA5),
+                    ];
+                    let word = |a: u64, b: u64| {
+                        if a == wi && b == wj { 0xA5 } else { a * 16 + b }
+                    };
+                    assert_eq!(eval(&m, &ins, "y", 8), word(i, j), "{i} {j} {wi} {wj}");
+                    assert_eq!(eval(&m, &ins, "z", 8), word(2, 1));
+                    assert_eq!(eval(&m, &ins, "u", 8), word(i, 1));
+                }
+            }
+        }
+    }
+    // every word keeps its RTL name
+    let (mods, _) = lower(
+        "module t(input logic clk, input logic [1:0] i, input logic [3:0] d);\n\
+           logic [3:0] m [0:3][2];\n\
+           always_ff @(posedge clk) m[i][1] <= d;\n\
+         endmodule\n",
+    );
+    let t = mods.iter().find(|x| x.name == "t").unwrap();
+    for a in 0..4 {
+        for b in 0..4 {
+            let n = format!("m[{a}][1][{b}]");
+            assert!(t.instances.iter().any(|x| *x.name == *n), "{n}");
+        }
+    }
+}
+
+#[test]
+fn p4_mixed_bounds_bit_selects_and_word_selects() {
+    let m = clean(
+        "module t(input logic [1:0] i, input logic j, input logic [1:0] b, input logic [1:0] x,\n\
+                  output logic [3:0] w0, output logic [3:0] w1, output logic r);\n\
+           logic [3:0] n [2:0][0:1];\n\
+           always_comb begin\n\
+             n = '{default: 4'hF};\n\
+             n[i][j][1:0] = x;\n\
+             n[0][j][b] = 1'b0;\n\
+           end\n\
+           assign w0 = n[1][0];\n\
+           assign w1 = n[0][1];\n\
+           assign r = n[i][j][b];\n\
+         endmodule\n",
+    );
+    for i in 0..3u64 {
+        for j in 0..2u64 {
+            for b in 0..4u64 {
+                let ins = [("i", 2, i), ("j", 1, j), ("b", 2, b), ("x", 2, 1)];
+                let word = |a: u64, c: u64| {
+                    let mut v = 0xFu64;
+                    if a == i && c == j {
+                        v = (v & !3) | 1;
+                    }
+                    if a == 0 && c == j {
+                        v &= !(1 << b);
+                    }
+                    v
+                };
+                assert_eq!(eval(&m, &ins, "w0", 4), word(1, 0), "{i} {j} {b}");
+                assert_eq!(eval(&m, &ins, "w1", 4), word(0, 1), "{i} {j} {b}");
+                assert_eq!(eval(&m, &ins, "r", 1), (word(i, j) >> b) & 1, "{i} {j} {b}");
+            }
+        }
+    }
+}
+
+#[test]
+fn p4_sub_arrays_and_nested_patterns() {
+    let m = clean(
+        "module t(input logic k, input logic [1:0] s, output logic [7:0] o1, output logic [7:0] o2,\n\
+                  output logic [7:0] o3, output logic [7:0] o4);\n\
+           logic [7:0] a [2][3];\n\
+           logic [7:0] b [0:1][0:2];\n\
+           logic [7:0] r [3];\n\
+           logic [7:0] c [2][3];\n\
+           always_comb begin\n\
+             a = '{'{8'd1, 8'd2, 8'd3}, '{8'd4, 8'd5, 8'd6}};\n\
+             b = a;\n\
+             r = a[k];\n\
+             b[0] = r;\n\
+             c = '{1: '{default: 8'd9}, default: '{8'd7, 8'd8, 8'd10}};\n\
+           end\n\
+           assign o1 = b[0][s];\n\
+           assign o2 = b[1][2];\n\
+           assign o3 = c[0][s];\n\
+           assign o4 = c[1][s];\n\
+         endmodule\n",
+    );
+    for k in 0..2u64 {
+        for s in 0..3u64 {
+            let ins = [("k", 1, k), ("s", 2, s)];
+            assert_eq!(eval(&m, &ins, "o1", 8), k * 3 + s + 1, "{k} {s}");
+            assert_eq!(eval(&m, &ins, "o2", 8), 6);
+            assert_eq!(eval(&m, &ins, "o3", 8), [7, 8, 10][s as usize]);
+            assert_eq!(eval(&m, &ins, "o4", 8), 9);
+        }
+    }
+}
+
+#[test]
+fn p4_memory_reset_and_loop_writes() {
+    let (mods, d) = lower(
+        "module t(input logic clk, input logic rst_n, input logic we, input logic [1:0] wa,\n\
+                  input logic wb, input logic [3:0] wd, output logic [3:0] q);\n\
+           logic [3:0] mem [4][2];\n\
+           logic [3:0] tab [2][2];\n\
+           always_ff @(posedge clk or negedge rst_n)\n\
+             if (!rst_n) mem <= '{default: '0};\n\
+             else if (we) mem[wa][wb] <= wd;\n\
+           always_ff @(posedge clk or negedge rst_n)\n\
+             if (!rst_n) begin\n\
+               for (int i = 0; i < 2; i++)\n\
+                 for (int j = 0; j < 2; j++) tab[i][j] <= 4'(i + j);\n\
+             end else tab[wb] <= mem[wa];\n\
+           assign q = mem[3][1] ^ tab[1][0];\n\
+         endmodule\n",
+    );
+    assert!(errors(&d).is_empty(), "{d:?}");
+    let m = mods.iter().find(|x| x.name == "t").unwrap();
+    // one reset flop per memory bit
+    for w in 0..4 {
+        for v in 0..2 {
+            for b in 0..4 {
+                let n = format!("mem[{w}][{v}][{b}]");
+                let i = m.instances.iter().find(|i| *i.name == *n).unwrap();
+                assert_eq!(&*i.type_name, "q3_dffre", "{n}");
+            }
+        }
+    }
+    for w in 0..2 {
+        for v in 0..2 {
+            for b in 0..4 {
+                let n = format!("tab[{w}][{v}][{b}]");
+                assert!(m.instances.iter().any(|i| *i.name == *n), "{n}");
+            }
+        }
+    }
+    // the D input of mem[2][1] loads wd when we, wa == 2, wb == 1
+    let mut s = Sim::new(m);
+    for (n, w, v) in [
+        ("we", 1, 1),
+        ("wa", 2, 2),
+        ("wb", 1, 1),
+        ("wd", 4, 0b1010),
+        ("rst_n", 1, 1),
+    ] {
+        s.set(n, w, v);
+    }
+    s.run();
+    assert!(s.d("mem[2][1][1]") && !s.d("mem[2][1][0]") && s.d("mem[2][1][3]"));
+}
+
+#[test]
+fn p4_parameter_arrays() {
+    let m = clean(
+        "module t(input logic i, input logic [1:0] j, output logic [7:0] y, output logic [7:0] z,\n\
+                  output logic [7:0] w, output logic [7:0] v);\n\
+           localparam logic [7:0] T [2][3] = '{'{8'd1, 8'd2, 8'd3}, '{8'd4, 8'd5, 8'd6}};\n\
+           localparam logic [7:0] D [0:1][0:1] = '{0: '{1: 8'd7, default: 8'd8}, default: 8'd9};\n\
+           logic [7:0] cp [3];\n\
+           always_comb cp = T[1];\n\
+           assign y = T[i][j];\n\
+           assign z = T[1][2] + D[0][1];\n\
+           assign w = {D[0][0][3:0], D[1][1][3:0]};\n\
+           assign v = cp[j];\n\
+         endmodule\n",
+    );
+    for i in 0..2u64 {
+        for j in 0..3u64 {
+            let ins = [("i", 1, i), ("j", 2, j)];
+            assert_eq!(eval(&m, &ins, "y", 8), i * 3 + j + 1);
+            assert_eq!(eval(&m, &ins, "z", 8), 6 + 7);
+            assert_eq!(eval(&m, &ins, "w", 8), 0x89);
+            assert_eq!(eval(&m, &ins, "v", 8), 4 + j);
+        }
+    }
+}
+
+#[test]
+fn p4_array_ports_word_by_word() {
+    let src = "module c(input logic [3:0] d [2][2], output logic [3:0] q [2][2]);\n\
+                 always_comb\n\
+                   for (int i = 0; i < 2; i++)\n\
+                     for (int j = 0; j < 2; j++) q[i][j] = d[j][i];\n\
+               endmodule\n\
+               module t(input logic [3:0] a [0:1][0:1], output logic [3:0] b [2][2]);\n\
+                 c u(.d(a), .q(b));\n\
+               endmodule\n";
+    let m = lower(src);
+    assert!(errors(&m.1).is_empty(), "{:?}", m.1);
+    let c = m.0.iter().find(|x| x.name == "c").unwrap();
+    let names: Vec<&str> = c.port_order.iter().map(|p| p.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "d[0][0]", "d[0][1]", "d[1][0]", "d[1][1]", "q[0][0]", "q[0][1]", "q[1][0]", "q[1][1]"
+        ]
+    );
+    // the child transposes its input array
+    let ins = [
+        ("d[0][0]", 4, 1),
+        ("d[0][1]", 4, 2),
+        ("d[1][0]", 4, 3),
+        ("d[1][1]", 4, 4),
+    ];
+    assert_eq!(eval(c, &ins, "q[0][1]", 4), 3);
+    assert_eq!(eval(c, &ins, "q[1][0]", 4), 2);
+    assert_eq!(eval(c, &ins, "q[1][1]", 4), 4);
+    // the parent connects word by word, from the left bound of each dimension
+    let t = m.0.iter().find(|x| x.name == "t").unwrap();
+    let u = &t.instances[0];
+    let pins: Vec<&str> = u.conns.iter().map(|c| &*c.pin).collect();
+    assert_eq!(
+        pins,
+        [
+            "d[0][0]", "d[0][1]", "d[1][0]", "d[1][1]", "q[0][0]", "q[0][1]", "q[1][0]", "q[1][1]"
+        ]
+    );
+    let conn = |p: &str| match u.conns.iter().find(|c| &*c.pin == p).unwrap().expr.as_ref() {
+        Some(nl::Expr::Concat(parts)) => match &parts[0] {
+            nl::Expr::Ref { name, .. } => name.to_string(),
+            e => format!("{e:?}"),
+        },
+        Some(nl::Expr::Ref { name, .. }) => name.to_string(),
+        e => format!("{e:?}"),
+    };
+    assert_eq!(conn("d[1][0]"), "a[1][0]");
+    assert_eq!(conn("q[0][1]"), "b[0][1]");
+}
+
+#[test]
+fn p4_array_arguments() {
+    let m = clean(
+        "module t(input logic [1:0] k, input logic [3:0] x, output logic [5:0] s,\n\
+                  output logic [3:0] o0, output logic [3:0] o1);\n\
+           logic [3:0] m [4][4];\n\
+           logic [3:0] r [2];\n\
+           function automatic logic [5:0] sum(input logic [3:0] v [4]);\n\
+             logic [5:0] acc;\n\
+             acc = '0;\n\
+             for (int i = 0; i < 4; i++) acc += 6'(v[i]);\n\
+             return acc;\n\
+           endfunction\n\
+           task automatic fill(output logic [3:0] o [2], input logic [3:0] y);\n\
+             o[0] = y; o[1] = ~y;\n\
+           endtask\n\
+           always_comb begin\n\
+             for (int a = 0; a < 4; a++)\n\
+               for (int b = 0; b < 4; b++) m[a][b] = 4'(a + b);\n\
+             s = sum(m[k]);\n\
+             fill(r, x);\n\
+           end\n\
+           assign o0 = r[0];\n\
+           assign o1 = r[1];\n\
+         endmodule\n",
+    );
+    for k in 0..4u64 {
+        let ins = [("k", 2, k), ("x", 4, 0b0110)];
+        assert_eq!(eval(&m, &ins, "s", 6), 4 * k + 6, "{k}");
+        assert_eq!(eval(&m, &ins, "o0", 4), 0b0110);
+        assert_eq!(eval(&m, &ins, "o1", 4), 0b1001);
+    }
+}
+
+#[test]
+fn p4_errors() {
+    let wrap = |body: &str| {
+        format!(
+            "module t(input logic [1:0] i, output logic [7:0] y);\n\
+               logic [7:0] m [4][2];\n\
+               logic [7:0] r [3];\n\
+               logic [7:0] s [2];\n\
+               function automatic logic [7:0] g(input logic [7:0] v [2]); return v[0]; endfunction\n\
+               {body}\n\
+             endmodule\n"
+        )
+    };
+    for (body, want) in [
+        ("assign y = m[1];", "is a sub-array [2]"),
+        ("assign y = m[i] + 1;", "is a sub-array [2]"),
+        ("always_comb m[1] = 8'd3;", "is a sub-array [2]"),
+        ("always_comb m[1] = r;", "have different sizes"),
+        ("always_comb y = g(r);", "is an unpacked array [2]"),
+        ("always_comb y = g(m);", "is an unpacked array [2]"),
+        ("always_comb y = g(y);", "is an unpacked array [2]"),
+        ("always_comb {m[1], y} = 16'd0;", "is a sub-array [2]"),
+        ("logic big [1024][1025];", "is too large"),
+        (
+            "localparam logic [3:0] P [2][2] = '{4'd1, '{4'd2, 4'd3}};",
+            "needs an assignment pattern",
+        ),
+        (
+            "localparam logic [7:0] P [2][2] = '{default: 0};\n\
+             assign y = P[i[0]];",
+            "is a sub-array [2]",
+        ),
+    ] {
+        let e = error_list(&wrap(body));
+        assert_eq!(e.len(), 1, "{body}: {e:?}");
+        assert_eq!(e[0].0, "HDL-E05", "{body}");
+        assert!(e[0].1.contains(want), "{body}: {e:?}");
+    }
+    // an unpacked array argument has no default value
+    let e = error_list(&wrap(
+        "function automatic logic [7:0] h(input logic [7:0] v [2] = '{default: 0});\n\
+           return v[1];\n\
+         endfunction\n\
+         always_comb y = h();",
+    ));
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert_eq!(e[0].0, "HDL-E02");
+    assert!(
+        e[0].1
+            .contains("default value of unpacked array argument 'v'")
+    );
+    // valid: a sub-array for a sub-array argument, a whole-row copy
+    assert!(error_list(&wrap("always_comb begin y = g(m[i]); s = m[3]; end")).is_empty());
+    // array ports: the shapes must match
+    let ports = |conn: &str| {
+        format!(
+            "module c(input logic [3:0] d [2][2], output logic [3:0] q);\n\
+               assign q = d[1][0];\n\
+             endmodule\n\
+             module t(output logic [3:0] y);\n\
+               logic [3:0] a [2][2]; logic [3:0] b [4]; logic [3:0] w [2][2];\n\
+               assign a = '{{default: '0}};\n\
+               assign b = '{{default: '0}};\n\
+               {conn}\n\
+             endmodule\n"
+        )
+    };
+    assert!(error_list(&ports("c u(.d(a), .q(y));")).is_empty());
+    for conn in [
+        "c u(.d(b), .q(y));",
+        "c u(.d(y), .q(y));",
+        "c u(.d(a[0]), .q(y));",
+    ] {
+        let e = error_list(&ports(conn));
+        assert_eq!(e.len(), 1, "{conn}: {e:?}");
+        assert_eq!(e[0].0, "HDL-E05", "{conn}");
+        assert!(
+            e[0].1.contains("is an unpacked array [2][2]"),
+            "{conn}: {e:?}"
+        );
+    }
+    let e = error_list(&ports("c u [1:0] (.d(a), .q());"));
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert_eq!(e[0].0, "HDL-E02");
+    // an output array port needs variables
+    let e = error_list(
+        "module c(output logic [3:0] q [2]);\n\
+           assign q = '{4'd1, 4'd2};\n\
+         endmodule\n\
+         module t;\n\
+           localparam logic [3:0] T [2] = '{4'd3, 4'd4};\n\
+           c u(.q(T));\n\
+         endmodule\n",
+    );
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert_eq!(e[0].0, "HDL-E05");
+    assert!(e[0].1.contains("connected to an expression"), "{e:?}");
+}
+
+#[test]
+fn p4_three_dimensions_and_inout_arrays() {
+    let m = clean(
+        "module t(input logic i, input logic [1:0] j, input logic k, input logic [1:0] b,\n\
+                  output logic r, output logic [3:0] w);\n\
+           logic [3:0] m [2][3][0:1];\n\
+           task automatic bump(inout logic [3:0] v [0:1]);\n\
+             v[0] = v[0] + 4'd1; v[1] = v[1] ^ v[0];\n\
+           endtask\n\
+           always_comb begin\n\
+             for (int x = 0; x < 2; x++)\n\
+               for (int y = 0; y < 3; y++)\n\
+                 for (int z = 0; z < 2; z++) m[x][y][z] = 4'(x * 6 + y * 2 + z);\n\
+             bump(m[1][j]);\n\
+           end\n\
+           assign r = m[i][j][k][b];\n\
+           assign w = m[1][2][1];\n\
+         endmodule\n",
+    );
+    for i in 0..2u64 {
+        for j in 0..3u64 {
+            for k in 0..2u64 {
+                for b in 0..4u64 {
+                    let ins = [("i", 1, i), ("j", 2, j), ("k", 1, k), ("b", 2, b)];
+                    let word = |x: u64, y: u64, z: u64| {
+                        let v = |z: u64| x * 6 + y * 2 + z;
+                        if x == 1 && y == j {
+                            let v0 = (v(0) + 1) & 0xF;
+                            if z == 0 { v0 } else { v(1) ^ v0 }
+                        } else {
+                            v(z)
+                        }
+                    };
+                    assert_eq!(
+                        eval(&m, &ins, "r", 1),
+                        (word(i, j, k) >> b) & 1,
+                        "{i}{j}{k}{b}"
+                    );
+                    assert_eq!(eval(&m, &ins, "w", 4), word(1, 2, 1), "{j}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn p4_parser_dimension_lists() {
+    let none = |_: &str, _: &str| None;
+    let (f, d) = parse_rtl(
+        "t.sv",
+        "module t(input logic [3:0] p [2][0:1]);\n\
+           localparam logic [3:0] T [2][3] = '{default: 0};\n\
+           logic [7:0] m [4][2][0:1], n [8];\n\
+           function automatic logic f(input logic a [2][2]); return a[0][0]; endfunction\n\
+         endmodule\n",
+        &[],
+        &none,
+    );
+    assert!(d.is_empty(), "{d:?}");
+    let dims: Vec<(String, usize)> = f.modules[0]
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            ast::Item::Var(v) => Some((v.name.clone(), v.array.len())),
+            ast::Item::Param(p) => Some((p.name.clone(), p.array.len())),
+            ast::Item::Function(f) => Some((f.name.clone(), f.args[0].array.len())),
+            _ => None,
+        })
+        .collect();
+    let want: Vec<(String, usize)> = [("p", 2), ("T", 2), ("m", 3), ("n", 1), ("f", 2)]
+        .iter()
+        .map(|(n, k)| (n.to_string(), *k))
+        .collect();
+    assert_eq!(dims, want);
 }
